@@ -1,0 +1,3164 @@
+/**
+ * TREE FARM V6.7 - shared OneTree engine, derived from Gaia V6.3 / OneTree V6.4.
+ * Original script: arthirob V1.7 (2024-10-14), adapted for Salerno.
+ *
+ * Launch Spruce-PotatoBay.js, Oak-Regalo.js or Oak-Gaia.js. Six parameters:
+ * coordinates, primaryGoal, treeType, logLevel, discordUserId, discordWebhookUrl.
+ * F8 starts/resumes, held F9 pauses, F7+F8 resets. Bind only the desired launcher.
+ *
+ * Reading map:
+ * 01 Launch contract        02 Geometry/settings       03 Live state
+ * 04 Parameters/axes        05 Chat/Discord            06 Controls/safety/ticks
+ * 07 Inventory/statistics   08 Equipment/food          09 Navigation/centering
+ * 10 Tree work/recovery     11 Inventory bridge trips  12 Supply chest
+ * 13 Rows/floors            14 Direct elevator         15 Startup/ownership
+ *
+ * Route X follows rows and route Z follows tree positions. Spruce rotates this
+ * frame; physical location messages still use world coordinates. Tick waits,
+ * action ordering, retry budgets and recovery state from V6.4 are retained.
+ * Snapshots are fresh per observation; no block/entity/chat reads are added.
+ */
+
+// ============================================================================
+// 01. Launch contract and diagnostic threshold
+// ============================================================================
+
+// Reject direct engine execution before player access or input ownership.
+if (typeof event === "undefined" || event == null || typeof event.getString !== "function")
+    throw new Error(
+        "Launch Spruce-PotatoBay.js, Oak-Regalo.js or Oak-Gaia.js instead of Tree Farm directly.",
+    );
+
+// World block grid, entry/elevator, supply aim and floor settings from the launcher.
+const farm = JSON.parse(String(event.getString("coordinates")));
+
+// Harvest goal: logs, saplings or leaf_blocks.
+const PRIMARY_GOAL = String(event.getString("primaryGoal"));
+
+// Species used for planting, refill, pickup accounting and log cleanup.
+const TREE_TYPE = String(event.getString("treeType"));
+
+// Minimum diagnostic severity accepted for chat and queued Discord.
+const MIN_LOG_LEVEL = parseLogLevel(event.getString("logLevel"));
+
+// Discord destination is supplied by the launcher, never embedded in this engine.
+const DISCORD_USER_ID = readDiscordParameter("discordUserId");
+// Required webhook destination; never print it in diagnostics.
+const DISCORD_WEBHOOK_URL = readDiscordParameter("discordWebhookUrl");
+
+// Validate saved geometry/species/goal before constructing route/player state.
+validateFarm(farm, PRIMARY_GOAL, TREE_TYPE);
+
+// Release label printed in diagnostics.
+const VERSION = "Tree Farm V6.7";
+
+// Canonical six-setting signature; other configurations cannot resume/reset this run.
+const RUN_PROFILE = JSON.stringify([farm, PRIMARY_GOAL, TREE_TYPE, MIN_LOG_LEVEL, DISCORD_USER_ID, DISCORD_WEBHOOK_URL]);
+
+// DEBUG includes all levels, INFO excludes DEBUG, ERROR is errors only, OFF silences all.
+const LOG_LEVELS = {
+    DEBUG: MIN_LOG_LEVEL === "DEBUG",
+    INFO: MIN_LOG_LEVEL === "DEBUG" || MIN_LOG_LEVEL === "INFO",
+    ERROR: MIN_LOG_LEVEL !== "OFF",
+};
+
+// ============================================================================
+// 02. Route geometry and fixed behavior settings
+// ============================================================================
+
+// --- Coordinate-frame conversion ---
+
+// Spruce uses rotated route axes; the two Oak farms use world X/Z directly.
+const rotated = farm.rowAxis === "z";
+
+// Convert world blocks, including the negative-block center offset.
+const toRouteBlock = (x, z) => (rotated ? [z, -x - 1] : [x, z]);
+
+// Convert an exact world X/Z point to route X/Z.
+const toRoutePoint = (x, z) => (rotated ? [z, -x] : [x, z]);
+
+// Convert route X/Z to world X/Z for physical location messages.
+const toWorldPoint = (x, z) => (rotated ? [-z, x] : [x, z]);
+
+// --- World layout converted into route blocks ---
+
+// Route-block elevator X/Z; center helpers add 0.5.
+const [lodestoneX, lodeStoneZ] = toRouteBlock(farm.elevator.x, farm.elevator.z);
+
+// Route-block entry X; it can precede the first harvest row.
+const [xWest] = toRouteBlock(farm.entry.x, farm.entry.z);
+
+// Final mapped row, excluding any outside boundary.
+const xEast = farm.lastRow;
+
+// Route-block near lane; Spruce maps this to its east lane.
+const zNorth = rotated ? -farm.nearLane - 1 : farm.nearLane;
+
+// Route-block far lane; Spruce maps this to its west lane.
+const zSouth = rotated ? -farm.farLane - 1 : farm.farLane;
+
+// Lowest valid feet Y.
+const firstLevel = farm.bottomY;
+
+// Number of supported harvest floors.
+const farmNumberLevel = farm.floorCount;
+
+// Spacing between rows on route X.
+const rowSpace = farm.rowSpacing;
+
+// First mapped row on route X.
+const firstRowX = farm.firstRow;
+
+// Spacing between tree positions on route Z.
+const treeSpace = farm.treeSpacing;
+
+// Distance from either lane to the first tree.
+const firstTreeDist = farm.firstTreeOffset;
+
+// Feet-Y spacing between floors.
+const levelSpace = farm.floorSpacing;
+
+// Number of mapped rows from validated geometry.
+const ROW_COUNT = Math.round((xEast - firstRowX) / rowSpace) + 1;
+
+// Number of positions in each mapped row.
+const TREES_PER_ROW = Math.round((zSouth - zNorth - 2 * firstTreeDist) / treeSpace) + 1;
+
+// --- Controls and retained interaction timing ---
+
+// Hold F9 to pause at the next ordinary/elevator tick.
+const PAUSE_KEY = "key.keyboard.f9";
+
+// F7 with the launch binding requests reset of the matching active run.
+const RESET_KEY = "key.keyboard.f7";
+
+// Version- and farm-specific pause/resume/reset flags.
+const CONTROL_STATE = "oneTreeV6_7." + farm.id + ".control";
+
+// Reusable list of all inputs owned by this engine.
+const CONTROLLED_KEYS = [
+    "forward",
+    "back",
+    "left",
+    "right",
+    "attack",
+    "use",
+    "sprint",
+    "sneak",
+    "jump",
+].map((key) => "key." + key);
+
+// Released-input ticks before recording the pause displacement anchor.
+const PAUSE_SETTLE_TICKS = 25;
+
+// Compatibility alias for existing canopy, equipment and statistics branches.
+const LEAF_GOAL = PRIMARY_GOAL;
+
+// Inherited eight-tick interaction/connection safeguard; no timing is shortened.
+const lagTick = 8;
+
+// --- Tool, food and planting-item preferences ---
+
+// Material order for usable axes; enchantments still determine cut duration.
+const AXE_PRIORITY = ["netherite", "diamond", "iron", "copper", "stone", "golden", "wooden"];
+
+// Leaf-tool order; goal-specific enchantment ranking takes precedence.
+const LEAF_PRIORITY = [
+    "stone_hoe",
+    "shears",
+    "netherite_hoe",
+    "diamond_hoe",
+    "iron_hoe",
+    "copper_hoe",
+    "golden_hoe",
+    "wooden_hoe",
+].map((name) => "minecraft:" + name);
+
+// Exact inherited food preference, highest priority first.
+const FOOD_PRIORITY = [
+    "golden_carrot",
+    "cooked_beef",
+    "baked_potato",
+    "cooked_porkchop",
+    "cooked_mutton",
+    "cooked_salmon",
+    "cooked_chicken",
+    "cooked_rabbit",
+    "cooked_cod",
+    "bread",
+    "rabbit_stew",
+    "mushroom_stew",
+    "beetroot_soup",
+    "pumpkin_pie",
+    "apple",
+    "carrot",
+    "potato",
+    "beetroot",
+    "melon_slice",
+    "sweet_berries",
+    "glow_berries",
+    "cookie",
+    "beef",
+    "porkchop",
+    "mutton",
+    "rabbit",
+    "cod",
+    "salmon",
+    "tropical_fish",
+    "dried_kelp",
+    "golden_apple",
+    "enchanted_golden_apple",
+].map((name) => "minecraft:" + name);
+
+// Base mining speeds used with Efficiency to compute timed cuts.
+const axeSpeeds = { wooden: 2, stone: 4, copper: 5, iron: 6, diamond: 8, netherite: 9, golden: 12 };
+
+// Allowed axe IDs derived once from material order.
+const axeIds = AXE_PRIORITY.map((tier) => "minecraft:" + tier + "_axe");
+
+// Only this species is planted/refilled; mangrove uses propagules.
+const saplingIds = [
+    "minecraft:" + (TREE_TYPE === "mangrove" ? "mangrove_propagule" : TREE_TYPE + "_sapling"),
+];
+
+// Species log and stripped-log IDs precomputed for hot-path matching.
+const TREE_LOG_IDS = new Set([
+    "minecraft:" + TREE_TYPE + "_log",
+    "minecraft:stripped_" + TREE_TYPE + "_log",
+]);
+
+// Precomputed species leaf item ID.
+const TREE_LEAF_ID = "minecraft:" + TREE_TYPE + "_leaves";
+
+// Reusable hoe-only subset for canopy preferences.
+const LEAF_HOE_IDS = LEAF_PRIORITY.filter((id) => id.endsWith("_hoe"));
+
+// Constant-time food rank lookup for single-scan selection.
+const FOOD_RANK = new Map(FOOD_PRIORITY.map((id, index) => [id, index]));
+
+// --- Canopy and planting timing ---
+
+// Initial straight-up leaf attack duration.
+const CANOPY_OVERHEAD_TICKS = 6;
+
+// Yaw change per canopy spin tick.
+const CANOPY_SPIN_DEGREES_PER_TICK = 40;
+
+// Full turns at each upward canopy pitch.
+const CANOPY_SPIN_TURNS = 3;
+
+// Pitch for the final canopy pass near eye level.
+const CANOPY_FINAL_PITCH = -10;
+
+// Placement attempts before the guarded empty-hand recovery.
+const PLANT_ATTEMPTS = 3;
+
+// Maximum use hold per planting attempt.
+const PLANT_USE_TICKS = 10;
+
+// Released-use ticks for delayed inventory-consumption confirmation.
+const PLANT_CONFIRM_TICKS = 20;
+
+// --- Movement, centering and tree recovery ---
+
+// Released-movement ticks for cardinal heading settling.
+const CARDINAL_SNAP_TICKS = 3;
+
+// One-tick precision correction taps.
+const TREE_STEP_TICKS = 1;
+
+// Released-movement ticks between precision taps.
+const TREE_SETTLE_TICKS = 6;
+
+// Existing follow-through tick before braking a tree approach.
+const TREE_APPROACH_FINISH_TICKS = 1;
+
+// Permitted X/Z error from a tree block center.
+const treeCenterTolerance = 0.3;
+
+// Recenter after this many newly completed spots, including empty ones.
+const RECENTER_EVERY_SPOTS = 10;
+
+// Stricter precision required on entering a row.
+const ROW_START_CENTER_TOLERANCE = 0.05;
+
+// Precision required for periodic and plant-reset centering.
+const PERIODIC_CENTER_TOLERANCE = 0.1;
+
+// Release forward before the center and let movement settle after lower cutting.
+const CUT_TREE_BRAKE_MARGIN = 0.1;
+
+// Bound on advancing into the freshly cut tree position.
+const CUT_TREE_ADVANCE_MAX_TICKS = 40;
+
+// Current-tree, previous-tree, then row-entry recovery stages.
+const TREE_RETRY_LIMIT = 3;
+
+// Retreat distance for bounded shallow obstruction clearing.
+const OBSTRUCTION_RETREAT = 2;
+
+// Shallow obstruction aim avoiding sustained mining toward the floor.
+const OBSTRUCTION_LOW_PITCH = 18;
+
+// Released-input delay before a recoverable row/trip retry.
+const rowRetryTicks = 40;
+
+// --- Inventory disposal and refill targets ---
+
+// Maximum retries of an interrupted inventory-trip phase.
+const INVENTORY_TRIP_RETRY_LIMIT = 3;
+
+// Required empty main/hotbar slots after permitted bridge discards.
+const FREE_SLOTS_AFTER_CLEANUP = 18;
+
+// Horizontal aim-settle ticks before each individual drop.
+const DROP_AIM_SETTLE_TICKS = 3;
+
+// Apple reserve retained across bridge cleanup.
+const APPLES_TO_KEEP = 128;
+
+// Select tools strictly above this; cleanup discards tools strictly below it.
+const MIN_DURABILITY = 10;
+
+// Desired usable leaf-tool count after refill.
+const leafToolsNeeded = 6;
+
+// Inherited floor sapling target, including two buffer stacks.
+const saplingStack = Math.floor((ROW_COUNT * TREES_PER_ROW) / 64) + 2;
+
+// --- Direct-elevator timing and guards ---
+
+// Per-axis elevator center tolerance before a direct jump.
+const ELEVATOR_XZ_TOLERANCE = 0.2;
+
+// Allowed feet-Y error around source/expected target floors.
+const ELEVATOR_Y_TOLERANCE = 0.3;
+
+// Half-second released-input settle before each jump attempt.
+const ELEVATOR_SETTLE_MS = 500;
+
+// Response ticks for expected-floor confirmation after releasing Space.
+const ELEVATOR_WAIT_TICKS = 60;
+
+// Initial jump attempt plus five retries.
+const ELEVATOR_MAX_ATTEMPTS = 6;
+
+// Initial Space pulse length.
+const ELEVATOR_JUMP_HOLD_TICKS = 1;
+
+// Extra hold tick per retry; release early on any Y change.
+const ELEVATOR_JUMP_HOLD_INCREMENT_TICKS = 1;
+
+// --- Discord delivery settings ---
+
+// Carried-forward private delivery settings; movement never waits for a network request.
+const DISCORD = {
+    ENABLED: true,
+    PING: true,
+    WEBHOOK_URL: DISCORD_WEBHOOK_URL,
+    USER_ID: DISCORD_USER_ID,
+};
+
+// ============================================================================
+// 03. Per-instance state; only control flags and ownership are shared
+// ============================================================================
+
+// Route-frame player for ordinary movement; safety/elevator code still reads fresh players.
+const p = routePlayer(Player.getPlayer());
+
+// Working inventory handle, refreshed after waits/transfers as before.
+var inv;
+
+// Axe cut duration recalculated when the selected axe changes.
+var breakTime;
+
+// Active route-block row X.
+var currentRow;
+
+// Route-block Z measured on entering/replaying a row.
+var currentZ;
+
+// Active floor feet Y, updated only after expected-floor confirmation.
+var currentY;
+
+// Route-block tree Z currently being approached or recovered.
+var nextLog;
+
+// Row direction: 0 increases route Z; 1 decreases it.
+var dir;
+
+// Session time origin for rates and estimated completion.
+let startTime;
+
+// Enables active-floor checks in ordinary harvest ticks.
+let workingRow = false;
+
+// Attack role maintained during tool durability replacement.
+let activeTool;
+
+// Cached input ownership for ordinary key requests.
+const heldKeys = new Set();
+
+// Identity sentinel distinguishing explicit reset from ordinary failures.
+const restartRun = new Error("Restart requested");
+
+// Previous health and absorption baselines for damage diagnostics.
+let previousHealth, previousAbsorption;
+
+// Last off-floor integer Y already reported, avoiding repeated warnings.
+let lastInvalidFloor;
+
+// Expected feet Y during a bounded transition, null otherwise.
+let elevatorTargetY = null;
+
+// Readable phase included in transition/stop diagnostics.
+let levelShiftStage = "idle";
+
+// Enables approach/correction diagnostics while completing/changing floors.
+let levelShiftActive = false;
+
+// Positive observed log deltas since this run started.
+let sessionLogs = 0;
+
+// Previous log inventory baseline; undefined before initialization.
+let previousLogCount;
+
+// Positive sapling pickup deltas, excluding supply refill.
+let sessionSaplings = 0;
+
+// Previous sapling inventory baseline.
+let previousSaplingCount;
+
+// Positive leaf pickup deltas, excluding supply refill.
+let sessionLeaves = 0;
+
+// Previous leaf inventory baseline.
+let previousLeafCount;
+
+// Planned remaining work by floor for the chosen start.
+const plannedLevelSpots = new Map();
+
+// Newly completed spots used for periodic recentering and ETA.
+let completedTreeSpots = 0;
+
+// Completion keys deduplicating recovery/replay.
+const completedTreeSpotKeys = new Set();
+
+// Suppresses sapling/leaf pickup credit during supply transfers.
+let refillingSaplings = false;
+
+// Full-inventory latch retained until cleanup explicitly updates it.
+let inventoryWasFull = false;
+
+// Saved tree, bridge, phase and failures for a resumable inventory detour.
+let inventoryDropTrip = null;
+
+// Confirmed placement count.
+var plantedSapling = 0;
+
+// Confirmed planting keys; cutting a new trunk clears its marker.
+const plantedTreeSpots = new Set();
+
+// Pending diagnostic lines and mention intent.
+const discordQueue = [];
+
+// HTTP client, pending future, current batch and next permitted send time.
+let discordClient = null,
+    discordFuture = null,
+    discordBatch = null,
+    sendAfter = 0;
+
+// Terminal delivery-failure flag; local reporting still follows severity.
+let discordFailed = false;
+
+// True after the owned run ends gameplay and attempts every cleanup step.
+let runStopped = false;
+
+// Prevent duplicate terminal reports from nested failure/cleanup paths.
+let stopReported = false;
+
+/** Fatal failures bypass recovery; the outer run releases inputs and ownership. */
+class FatalRunError extends Error {}
+
+/** Blocked approaches allow first-stage bounded obstruction clearing. */
+class ApproachBlockedError extends Error {}
+
+// ============================================================================
+// 04. Parameter validation and axis adaptation
+// ============================================================================
+
+/**
+ * Validate and normalize the fourth launcher parameter before player access. Missing/unknown
+ * values fail; case and surrounding whitespace are accepted.
+ */
+/** Read a required private destination string without including its value in errors/logs. */
+function readDiscordParameter(name) {
+    const value = event.getString(name);
+    if (value == null || String(value).trim() === "") throw new Error(name + " is required.");
+    return String(value).trim();
+}
+
+/** Normalize and validate the minimum diagnostic severity before player access. */
+function parseLogLevel(value) {
+    const level = String(value).trim().toUpperCase();
+    if (!["DEBUG", "INFO", "ERROR", "OFF"].includes(level))
+        throw new Error("logLevel must be DEBUG, INFO, ERROR, or OFF.");
+    return level;
+}
+
+/**
+ * Validate saved farm geometry, species and goal before input control. This verifies the
+ * coordinate contract, not current terrain or access.
+ */
+function validateFarm(c, goal, species) {
+    if (!c || !/^[a-z][a-z0-9-]*$/.test(c.id) || !["x", "z"].includes(c.rowAxis))
+        throw new Error("Farm requires an id and rowAxis x or z.");
+    if (!["logs", "saplings", "leaf_blocks"].includes(goal))
+        throw new Error("primaryGoal must be logs, saplings, or leaf_blocks.");
+    if (
+        ![
+            "oak",
+            "spruce",
+            "birch",
+            "jungle",
+            "acacia",
+            "dark_oak",
+            "cherry",
+            "pale_oak",
+            "mangrove",
+        ].includes(species)
+    )
+        throw new Error("Unsupported treeType: " + species);
+    for (const key of [
+        "firstRow",
+        "lastRow",
+        "rowSpacing",
+        "nearLane",
+        "farLane",
+        "firstTreeOffset",
+        "treeSpacing",
+        "bottomY",
+        "floorCount",
+        "floorSpacing",
+    ])
+        if (!Number.isInteger(c[key]))
+            throw new Error("Farm " + key + " must be an integer block/grid value.");
+    for (const key of [
+        "rowSpacing",
+        "firstTreeOffset",
+        "treeSpacing",
+        "floorCount",
+        "floorSpacing",
+    ])
+        if (c[key] <= 0) throw new Error("Farm " + key + " must be positive.");
+    const length = c.rowAxis === "z" ? c.nearLane - c.farLane : c.farLane - c.nearLane;
+    if (
+        c.lastRow < c.firstRow ||
+        (c.lastRow - c.firstRow) % c.rowSpacing !== 0 ||
+        length < 2 * c.firstTreeOffset ||
+        (length - 2 * c.firstTreeOffset) % c.treeSpacing !== 0
+    )
+        throw new Error("Farm bounds must describe complete rows and evenly spaced tree spots.");
+    for (const key of ["entry", "elevator"])
+        if (!c[key] || !Number.isInteger(c[key].x) || !Number.isInteger(c[key].z))
+            throw new Error("Farm " + key + " requires integer world block x/z.");
+    if ((c.rowAxis === "x" ? c.entry.z : c.entry.x) !== c.nearLane)
+        throw new Error("Farm entry must be on its near lane.");
+    const entryRow = c.rowAxis === "x" ? c.entry.x : c.entry.z;
+    if (entryRow > c.firstRow) throw new Error("Farm entry must be at or before its first row.");
+    if (!c.supplyAim || ![c.supplyAim.x, c.supplyAim.z, c.supplyAim.yOffset].every(Number.isFinite))
+        throw new Error("Farm supplyAim requires finite world x/z and yOffset.");
+}
+
+/**
+ * Adapt positions and both aim overloads into the shared route frame. Fresh safety/elevator
+ * players use the same rotation as movement.
+ */
+function routePlayer(player) {
+    if (player == null || !rotated) return player;
+    return {
+        getX: () => player.getZ(),
+        getZ: () => -player.getX(),
+        getY: () => player.getY(),
+        getYaw: () => ((player.getYaw() - 90 + 540) % 360) - 180,
+        getPitch: () => player.getPitch(),
+        getHealth: () => player.getHealth(),
+        getAbsorptionHealth: () =>
+            typeof player.getAbsorptionHealth === "function" ? player.getAbsorptionHealth() : 0,
+        getFoodLevel: () => player.getFoodLevel(),
+        lookAt: (x, y, z) => (z === undefined ? player.lookAt(x + 90, y) : player.lookAt(-z, y, x)),
+        interact: () => player.interact(),
+    };
+}
+
+// ============================================================================
+// 05. Filtered chat and queued Discord delivery
+// ============================================================================
+
+/**
+ * Apply severity before rendering, writing chat and queuing Discord. An ERROR or mention
+ * requires a stopped owned run; accidental live-run ERROR requests become unpinged INFO.
+ * Filtering changes diagnostics only, never a safety/action decision.
+ */
+function log(level, message, ping = false) {
+    // ERROR requires a fully stopped run; live-run issues remain informational.
+    if (level === "ERROR" && !runStopped) level = "INFO";
+    if (!LOG_LEVELS[level]) return;
+    const text = typeof message === "function" ? message() : message;
+    const line =
+        "[" +
+        new Date().toISOString() +
+        "][" +
+        VERSION +
+        " / " +
+        farm.id +
+        " / " +
+        TREE_TYPE +
+        "][" +
+        level +
+        "] " +
+        text;
+    Chat.log(line);
+    if (DISCORD.ENABLED && !discordFailed)
+        discordQueue.push({
+            line: line.slice(0, 1800),
+            ping: DISCORD.PING && ping && runStopped && level === "ERROR",
+        });
+}
+
+/**
+ * Disable a failed diagnostic transport without stopping gameplay. Report its loss as INFO
+ * without a mention; delivery failure alone is not a terminal farming error.
+ */
+function discordFailure(message) {
+    discordFailed = true;
+    discordQueue.length = 0;
+    log("INFO", "Discord delivery: " + message);
+}
+
+/**
+ * Advance asynchronous Discord responses/requests without waiting for the network. Preserve
+ * batching, mentions, rate-limit requeue and failure handling.
+ */
+function pumpDiscord() {
+    if (discordFailed || (!discordFuture && !discordQueue.length)) return;
+    try {
+        const now = Date.now();
+        // Finish one pending request before considering another batch.
+        if (discordFuture) {
+            if (!discordFuture.isDone()) return;
+            const response = discordFuture.join();
+            discordFuture = null;
+            const status = response.statusCode();
+            if (status === 429) {
+                // Put the entire unsent batch back in order and honor the server delay.
+                const seconds = Number(response.headers().firstValue("Retry-After").orElse("1"));
+                sendAfter =
+                    now +
+                    Math.max(1000, Number.isFinite(seconds) ? Math.ceil(seconds * 1000) : 1000);
+                discordQueue.unshift(...discordBatch);
+            } else if (status < 200 || status >= 300) {
+                discordFailure("HTTP " + status + ". Check the webhook configuration.");
+            }
+            discordBatch = null;
+            return;
+        }
+        if (now < sendAfter) return;
+        // Build the next bounded message without waiting for its network response.
+        discordBatch = [];
+        let content = "",
+            ping = false;
+        while (discordQueue.length && content.length + discordQueue[0].line.length < 1900) {
+            const entry = discordQueue.shift();
+            content += (content ? "\n" : "") + entry.line;
+            ping = ping || entry.ping;
+            discordBatch.push(entry);
+        }
+        if (ping) content = "<@" + DISCORD.USER_ID + "> " + content;
+        const HttpRequest = Java.type("java.net.http.HttpRequest");
+        const Duration = Java.type("java.time.Duration");
+        if (!discordClient)
+            discordClient = Java.type("java.net.http.HttpClient")
+                .newBuilder()
+                .connectTimeout(Duration.ofSeconds(5))
+                .build();
+        const url =
+            DISCORD.WEBHOOK_URL + (DISCORD.WEBHOOK_URL.includes("?") ? "&" : "?") + "wait=true";
+        const request = HttpRequest.newBuilder(Java.type("java.net.URI").create(url))
+            .timeout(Duration.ofSeconds(8))
+            .header("Content-Type", "application/json")
+            .POST(
+                Java.type("java.net.http.HttpRequest$BodyPublishers").ofString(
+                    JSON.stringify({
+                        content,
+                        allowed_mentions: { parse: [], users: ping ? [DISCORD.USER_ID] : [] },
+                    }),
+                ),
+            )
+            .build();
+        discordFuture = discordClient.sendAsync(
+            request,
+            Java.type("java.net.http.HttpResponse$BodyHandlers").discarding(),
+        );
+        sendAfter = now + 500;
+    } catch (_) {
+        discordFuture = null;
+        discordFailure("Request failed. Check the webhook URL and connection.");
+    }
+}
+
+/**
+ * Drain queued diagnostics for a bounded time after input ownership has been released.
+ */
+function flushDiscord() {
+    // The run calls this only after releasing its controlled inputs.
+    for (let n = 0; n < 220 && !discordFailed && (discordFuture || discordQueue.length); n++) {
+        pumpDiscord();
+        if (discordFuture || discordQueue.length) Client.waitTick(1);
+    }
+    if (!discordFailed && (discordFuture || discordQueue.length))
+        discordFailure("Timed out with diagnostics still queued.");
+}
+
+// ============================================================================
+// 06. Controls, fresh safety observations and tick pipelines
+// ============================================================================
+
+/**
+ * Maintain ordinary held-key ownership and avoid duplicate key requests.
+ */
+function setKey(key, down) {
+    if (down === heldKeys.has(key)) return;
+    if (down) heldKeys.add(key);
+    else heldKeys.delete(key);
+    KeyBind.keyBind(key, down);
+}
+
+/**
+ * Release every key the engine may control, including attack, use and Space.
+ */
+function releaseInputs() {
+    for (const key of CONTROLLED_KEYS) {
+        setKey(key, false);
+    }
+}
+
+/**
+ * Close the current screen if present; callers preserve their existing try/finally and error
+ * boundaries.
+ */
+function closeOpenScreen() {
+    const screen = Hud.getOpenScreen();
+    if (screen != null) screen.close();
+}
+
+/**
+ * Clear the matching version/farm pause, resume and reset flags in their original order.
+ */
+function clearControlFlags() {
+    GlobalVars.putBoolean(CONTROL_STATE + ".paused", false);
+    GlobalVars.putBoolean(CONTROL_STATE + ".resume", false);
+    GlobalVars.putBoolean(CONTROL_STATE + ".reset", false);
+}
+
+/**
+ * Identify reset sentinels and fatal failures that must bypass ordinary retries.
+ */
+function isRunInterruption(error) {
+    return error === restartRun || error instanceof FatalRunError;
+}
+
+/**
+ * Throw the reset sentinel when the matching launcher requests a reset.
+ */
+function checkReset() {
+    if (GlobalVars.getBoolean(CONTROL_STATE + ".reset")) {
+        throw restartRun;
+    }
+}
+
+/**
+ * Read a fresh player, report health/absorption loss and reject death/disconnect. Release
+ * off-floor inputs except during bounded, centered elevator transit.
+ */
+function observeDamage() {
+    const player = routePlayer(Player.getPlayer());
+    if (player == null) throw new FatalRunError("Player is unavailable");
+    const health = player.getHealth();
+    const absorption =
+        typeof player.getAbsorptionHealth === "function" ? player.getAbsorptionHealth() : 0;
+    if (
+        previousHealth !== undefined &&
+        (health < previousHealth || absorption < previousAbsorption)
+    ) {
+        const event = health < previousHealth ? "Damage taken" : "Absorption decreased";
+        log(
+            "INFO",
+            `${event} at ${location()}. Health ${previousHealth} â†’ ${health}, absorption ${previousAbsorption} â†’ ${absorption}.`,
+        );
+    }
+    previousHealth = health;
+    previousAbsorption = absorption;
+    if (health <= 0) throw new FatalRunError("Player died");
+    const feetY = Math.floor(player.getY());
+    if (!isFarmFloor(feetY)) {
+        // A normal jump reaches non-floor heights. Keep the requested jump held only
+        // during a bounded, centered transition between this source and target floor.
+        const inElevatorTransit =
+            elevatorTargetY !== null &&
+            !workingRow &&
+            player.getY() >= currentY - ELEVATOR_Y_TOLERANCE &&
+            player.getY() <= elevatorTargetY + ELEVATOR_Y_TOLERANCE &&
+            atBlockCenter(lodestoneX, lodeStoneZ, ELEVATOR_XZ_TOLERANCE);
+        if (inElevatorTransit) {
+            if (lastInvalidFloor !== feetY) {
+                log(
+                    "DEBUG",
+                    () =>
+                        `Elevator transit height Y=${player.getY().toFixed(3)} between source Y=${currentY} and target Y=${elevatorTargetY}; retaining requested inputs (jump=${heldKeys.has("key.jump")}).`,
+                );
+            }
+            lastInvalidFloor = feetY;
+            return;
+        }
+        releaseInputs();
+        if (lastInvalidFloor !== feetY) {
+            log(
+                "INFO",
+                `Player is off the valid tree floors at Y=${player.getY()}. Valid feet Y values run from ${firstLevel} to ${firstLevel + (farmNumberLevel - 1) * levelSpace} every ${levelSpace} blocks.`,
+            );
+        }
+        lastInvalidFloor = feetY;
+    } else {
+        lastInvalidFloor = undefined;
+    }
+}
+
+/**
+ * Observe safety and inventory without advancing time. Ordinary waits call this before/after
+ * each tick; direct elevator ticks remain separate.
+ */
+function observeRunState() {
+    observeDamage();
+    observeInventory();
+}
+
+/**
+ * Suspend the live call stack, release inputs and close menus before recording a settled
+ * anchor. Validate resume displacement and restore slot/aim/menu/keys; never replay an elevator
+ * pulse.
+ */
+function pauseRun() {
+    const savedKeys = Array.from(heldKeys);
+    const savedSlot = Player.openInventory().getSelectedHotbarSlotIndex();
+    const yaw = p.getYaw(),
+        pitch = p.getPitch();
+    const type = String(Player.openInventory().getType());
+    const reopenChest = type === "3 Row Chest" || type === "6 Row Chest";
+    releaseInputs();
+    closeOpenScreen();
+    GlobalVars.putBoolean(CONTROL_STATE + ".resume", false);
+    GlobalVars.putBoolean(CONTROL_STATE + ".paused", true);
+    for (let tick = 0; tick < PAUSE_SETTLE_TICKS; tick++) pausedTick();
+    const [x, y, z] = [p.getX(), p.getY(), p.getZ()];
+    log("INFO", `Paused at ${location()}. Release F9 and press F8 to resume here; F7+F8 resets.`);
+    while (true) {
+        pausedTick();
+        if (
+            !GlobalVars.getBoolean(CONTROL_STATE + ".resume") ||
+            KeyBind.getPressedKeys().contains(PAUSE_KEY)
+        )
+            continue;
+        const validHeight =
+            Math.abs(p.getY() - y) <= 0.3 ||
+            (elevatorTargetY !== null && Math.abs(p.getY() - elevatorTargetY) <= 0.3);
+        if (Math.hypot(p.getX() - x, p.getZ() - z) > 0.3 || !validHeight) {
+            GlobalVars.putBoolean(CONTROL_STATE + ".resume", false);
+            log(
+                "INFO",
+                `Return to the paused position X=${x}, Y=${y}, Z=${z}, then press F8 again.`,
+            );
+            continue;
+        }
+        break;
+    }
+    releaseInputs();
+    inv = Player.openInventory();
+    inv.setSelectedHotbarSlotIndex(savedSlot);
+    p.lookAt(yaw, pitch);
+    if (reopenChest) {
+        setKey("key.use", true);
+        try {
+            pausedTick();
+        } finally {
+            setKey("key.use", false);
+        }
+        let opened = false;
+        for (let tick = 0; tick < 40; tick++) {
+            inv = Player.openInventory();
+            const currentType = String(inv.getType());
+            if (currentType === "3 Row Chest" || currentType === "6 Row Chest") {
+                opened = true;
+                break;
+            }
+            pausedTick();
+        }
+        if (!opened) throw new Error("Could not reopen the supply chest after resuming.");
+    }
+    for (const key of savedKeys) {
+        if (elevatorTargetY !== null && (key === "key.jump" || key === "key.use")) continue;
+        setKey(key, true);
+    }
+    GlobalVars.putBoolean(CONTROL_STATE + ".paused", false);
+    GlobalVars.putBoolean(CONTROL_STATE + ".resume", false);
+    log("INFO", `Resuming in place at ${location()}. Hold F9 to pause.`);
+}
+
+/**
+ * Check reset, observe safety/products, pump delivery and then wait one tick while paused.
+ */
+function pausedTick() {
+    checkReset();
+    observeRunState();
+    pumpDiscord();
+    Client.waitTick();
+}
+
+/**
+ * Preserve the ordinary pre/post-tick safety, inventory, pause and tool-maintenance pipeline.
+ * Do not substitute this for direct elevator ticks.
+ */
+function waitTicks(count = 1) {
+    for (let i = 0; i < count; i++) {
+        checkReset();
+        if (KeyBind.getPressedKeys().contains(PAUSE_KEY)) pauseRun();
+        observeRunState();
+        if (workingRow) checkFarmFloor();
+        if (heldKeys.has("key.attack") && activeTool) maintainAttackTool();
+        pumpDiscord();
+        Client.waitTick();
+        observeRunState();
+        if (workingRow) checkFarmFloor();
+    }
+}
+
+// ============================================================================
+// 07. Inventory snapshots, collection accounting and completion estimates
+// ============================================================================
+
+/**
+ * Convert the Java stack item ID into a JavaScript string for stable comparisons.
+ */
+function itemId(stack) {
+    return String(stack.getItemID());
+}
+
+/**
+ * Read carried indices; product counts include offhand, free-space checks exclude it.
+ */
+function carriedSlots(inventory, includeOffhand = true) {
+    return Array.from(
+        inventory.getSlots(
+            ...(includeOffhand ? ["main", "hotbar", "offhand"] : ["main", "hotbar"]),
+        ),
+    );
+}
+
+/**
+ * Match only the configured species log and stripped-log items.
+ */
+function isLog(id) {
+    return TREE_LOG_IDS.has(id);
+}
+
+/**
+ * Sum stacks matching a predicate, consolidating the individual count helpers.
+ */
+function countCarriedItems(inventory, matches) {
+    return carriedSlots(inventory).reduce((total, slot) => {
+        const stack = inventory.getSlot(slot);
+        return total + (matches(itemId(stack)) ? stack.getCount() : 0);
+    }, 0);
+}
+
+/**
+ * Return selected-species logs, including offhand stock.
+ */
+function countCarriedLogs(inventory) {
+    return countCarriedItems(inventory, isLog);
+}
+
+/**
+ * Return the selected planting item count, including offhand stock.
+ */
+function countCarriedSaplings(inventory) {
+    return countCarriedItems(inventory, (id) => saplingIds.includes(id));
+}
+
+/**
+ * Return selected-species leaves, including offhand stock.
+ */
+function countCarriedLeaves(inventory) {
+    return countCarriedItems(inventory, (id) => id === TREE_LEAF_ID);
+}
+
+/**
+ * Read each carried stack once for product totals and empty cargo slots. The snapshot lasts for
+ * this observation only, never across ticks, swaps or drops.
+ */
+function readInventorySnapshot(inventory) {
+    const cargoSlots = new Set(carriedSlots(inventory, false));
+    const totals = { logs: 0, saplings: 0, leaves: 0, freeSlots: 0 };
+    // Count offhand products; only main/hotbar slots contribute to free space.
+    for (const slot of carriedSlots(inventory)) {
+        const stack = inventory.getSlot(slot);
+        const id = itemId(stack);
+        const count = stack.getCount();
+        if (isLog(id)) totals.logs += count;
+        if (saplingIds.includes(id)) totals.saplings += count;
+        if (id === TREE_LEAF_ID) totals.leaves += count;
+        if (cargoSlots.has(slot) && count === 0) totals.freeSlots++;
+    }
+    return totals; // Fresh per observation, never cached across a tick, swap or drop.
+}
+
+/**
+ * Update pickup deltas/baselines from one fresh snapshot. Preserve positive-only credit, refill
+ * exclusions and the sticky full-inventory latch.
+ */
+function observeInventory() {
+    if (previousLogCount === undefined) return;
+    const totals = readInventorySnapshot(Player.openInventory());
+    sessionLogs += Math.max(0, totals.logs - previousLogCount);
+    previousLogCount = totals.logs;
+    // Supply withdrawals replenish stock and must not count as sapling/leaf pickups.
+    if (previousSaplingCount !== undefined && !refillingSaplings) {
+        sessionSaplings += Math.max(0, totals.saplings - previousSaplingCount);
+    }
+    previousSaplingCount = totals.saplings;
+    if (previousLeafCount !== undefined && !refillingSaplings) {
+        sessionLeaves += Math.max(0, totals.leaves - previousLeafCount);
+    }
+    previousLeafCount = totals.leaves;
+    // Preserve the full-inventory latch until cleanup explicitly updates it.
+    if (totals.freeSlots === 0) inventoryWasFull = true;
+}
+
+/**
+ * Count empty main/hotbar slots with the original cleanup threshold semantics.
+ */
+function freeInventorySlots(inventory) {
+    return carriedSlots(inventory, false).filter((slot) => inventory.getSlot(slot).getCount() === 0)
+        .length;
+}
+
+/**
+ * Refresh inventory observations and format the selected goal totals and per-minute rates.
+ */
+function sessionCollectionSummary() {
+    observeInventory();
+    const minutes = Math.max((Date.now() - startTime) / 60000, 1 / 60000);
+    const logs = `logs/min=${(sessionLogs / minutes).toFixed(1)}, total logs collected=${sessionLogs}`;
+    if (LEAF_GOAL === "logs") return logs;
+    const leaves = LEAF_GOAL === "leaf_blocks";
+    const name = leaves ? "leaves" : "saplings",
+        count = leaves ? sessionLeaves : sessionSaplings;
+    return `${logs}, ${name}/min=${(count / minutes).toFixed(1)}, total ${name} collected=${count}`;
+}
+
+/**
+ * Report exit totals and elapsed time; use cached totals when inventory access fails.
+ */
+function finalRunSummary(reason) {
+    // A disconnected player or broken inventory API must not suppress cached totals.
+    let cached = false;
+    try {
+        observeInventory();
+    } catch (_) {
+        cached = true;
+    }
+    const elapsed = Number.isFinite(startTime) ? Math.max(0, Date.now() - startTime) : 0;
+    const minutes = Math.max(elapsed / 60000, 1 / 60000);
+    log(
+        "INFO",
+        `Final run summary (${reason}): total logs=${sessionLogs}, total saplings=${sessionSaplings}, logs/min=${(sessionLogs / minutes).toFixed(1)}, saplings/min=${(sessionSaplings / minutes).toFixed(1)}, total time elapsed=${formatRemainingTime(elapsed)} (${Math.floor(elapsed / 1000)}s)${cached ? "; last recorded totals (inventory unavailable)" : ""}.`,
+    );
+}
+
+/**
+ * Plan work from a full/partial starting row through all later floors using fixed grid counts.
+ */
+function initializeCompletionPlan(z) {
+    plannedLevelSpots.clear();
+    const treesPerRow = TREES_PER_ROW;
+    const rowsPerFloor = ROW_COUNT;
+    const row = Math.floor(p.getX()) === xWest ? firstRowX : Math.floor(p.getX());
+    const firstRowRemaining =
+        z === zNorth || z === zSouth
+            ? treesPerRow
+            : Math.round(
+                  (dir === 0 ? zSouth - firstTreeDist - z : z - zNorth - firstTreeDist) / treeSpace,
+              ) + 1;
+    plannedLevelSpots.set(
+        currentY,
+        Math.round((xEast - row) / rowSpace) * treesPerRow + firstRowRemaining,
+    );
+    for (
+        let y = currentY + levelSpace;
+        y <= firstLevel + (farmNumberLevel - 1) * levelSpace;
+        y += levelSpace
+    ) {
+        plannedLevelSpots.set(y, rowsPerFloor * treesPerRow);
+    }
+}
+
+/**
+ * Format hours/minutes/seconds, or estimating until a usable rate exists.
+ */
+function formatRemainingTime(ms) {
+    if (!Number.isFinite(ms)) return "estimating";
+    const seconds = Math.max(0, Math.ceil(ms / 1000));
+    return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m ${seconds % 60}s`;
+}
+
+/**
+ * Combine pickup rates with level/farm ETA, deduplicating completed positions.
+ */
+function rowStatisticsSummary() {
+    const completedOnFloor = Array.from(completedTreeSpotKeys).filter(
+        (key) => Number(key.split(",")[1]) === currentY,
+    ).length;
+    const levelRemaining = Math.max(0, (plannedLevelSpots.get(currentY) || 0) - completedOnFloor);
+    const totalRemaining = Math.max(
+        0,
+        Array.from(plannedLevelSpots.values()).reduce((a, b) => a + b, 0) - completedTreeSpots,
+    );
+    const msPerSpot =
+        completedTreeSpots > 0 ? Math.max(0, Date.now() - startTime) / completedTreeSpots : NaN;
+    const eta = (remaining) =>
+        formatRemainingTime(
+            remaining === 0 && plannedLevelSpots.size
+                ? 0
+                : plannedLevelSpots.size
+                  ? remaining * msPerSpot
+                  : NaN,
+        );
+    return `${sessionCollectionSummary()}, estimated time remaining this level=${eta(levelRemaining)}, estimated time remaining entire farm=${eta(totalRemaining)}`;
+}
+
+// ============================================================================
+// 08. Equipment selection and food consumption
+// ============================================================================
+
+/**
+ * Choose the same highest-priority carried food in one slot scan. Strict rank improvement
+ * preserves first-slot ties and hotbar slot 3 placement.
+ */
+function equipFood() {
+    const slots = Array.from(inv.getSlots("hotbar", "main", "offhand"));
+    let bestSlot;
+    let bestRank = Infinity;
+    // Strict improvement preserves first-slot ties in the original slot order.
+    for (const slot of slots) {
+        const stack = inv.getSlot(slot);
+        const rank = FOOD_RANK.get(itemId(stack));
+        if (rank === undefined || rank >= bestRank || stack.getCount() <= 0) continue;
+        bestSlot = slot;
+        bestRank = rank;
+        if (rank === 0) break; // Nothing can outrank the first preferred food.
+    }
+    if (bestSlot === undefined) throw new FatalRunError("Out of supported food");
+    if (bestSlot !== 38) {
+        inv.swapHotbar(bestSlot, 2);
+        log("DEBUG", "Selected food " + FOOD_PRIORITY[bestRank] + ".");
+    }
+}
+
+/**
+ * Eat below the inherited hunger threshold with unchanged serving/use limits and guaranteed use
+ * release.
+ */
+function eat() {
+    for (let servings = 0; p.getFoodLevel() < 16; servings++) {
+        if (servings >= 16) throw new Error("Food failed to restore hunger");
+        equipFood();
+        inv.setSelectedHotbarSlotIndex(2);
+        waitTicks(2);
+        const food = itemId(inv.getSlot(38));
+        const before = inv.getSlot(38).getCount();
+        log("DEBUG", () => `Eating ${food}, hunger ${p.getFoodLevel()}.`);
+        setKey("key.use", true);
+        try {
+            for (
+                let ticks = 0;
+                itemId(inv.getSlot(38)) === food && inv.getSlot(38).getCount() >= before;
+                ticks++
+            ) {
+                if (ticks >= 65) throw new Error("Could not finish eating. Check the food slot.");
+                waitTicks();
+            }
+        } finally {
+            setKey("key.use", false);
+        }
+    }
+}
+
+/**
+ * Require an allowed tool ID and the inherited strict selection durability threshold.
+ */
+function usableTool(stack, ids) {
+    return ids.includes(itemId(stack)) && stack.getMaxDamage() - stack.getDamage() > MIN_DURABILITY;
+}
+
+/**
+ * Rank Silk Touch/Fortune according to the selected leaf goal.
+ */
+function leafEnchantRank(stack) {
+    const silk = stack.getEnchantment("Silk Touch") != null;
+    const fortune = stack.getEnchantment("Fortune") != null;
+    return LEAF_GOAL === "leaf_blocks" ? (silk ? 0 : fortune ? 1 : 2) : fortune ? 0 : silk ? 2 : 1;
+}
+
+/**
+ * Choose axe, leaf-tool or the precomputed hoe-only candidate list.
+ */
+function attackToolIds(kind) {
+    if (kind === "axe") return axeIds;
+    if (kind === "canopy" && LEAF_GOAL !== "leaf_blocks") {
+        const hoes = LEAF_HOE_IDS;
+        const slots = carriedSlots(inv);
+        if (slots.some((slot) => usableTool(inv.getSlot(slot), hoes))) return hoes;
+    }
+    return LEAF_PRIORITY;
+}
+
+/**
+ * Rank usable tools, select/swap the inherited slot and recalculate the axe cut duration.
+ */
+function selectAttackTool(kind) {
+    activeTool = kind;
+    const leaf = kind !== "axe";
+    const ids = attackToolIds(kind);
+    const slots = Array.from(inv.getSlots("hotbar", "main", "offhand"));
+    const candidates = slots.filter((slot) => usableTool(inv.getSlot(slot), ids));
+    candidates.sort((a, b) => {
+        const first = inv.getSlot(a),
+            second = inv.getSlot(b);
+        const enchantOrder = leaf ? leafEnchantRank(first) - leafEnchantRank(second) : 0;
+        return enchantOrder || ids.indexOf(itemId(first)) - ids.indexOf(itemId(second));
+    });
+
+    let index = leaf ? 3 : 0;
+    let slot = candidates[0];
+    if (slot === undefined) {
+        if (!leaf) throw new FatalRunError("No axe above 10 durability");
+        slot = slots.find((candidate) => itemId(inv.getSlot(candidate)) === "minecraft:air");
+        if (slot === undefined) {
+            log("DEBUG", "Leaf clearing skipped because there is no usable tool or empty slot.");
+            return false;
+        }
+        if (slot >= 36 && slot <= 44) index = slot - 36;
+    }
+    const stack = inv.getSlot(slot);
+    if (!leaf) {
+        const tier = itemId(stack).slice("minecraft:".length, -"_axe".length);
+        const enchantment = stack.getEnchantment("Efficiency");
+        const efficiency = enchantment == null ? 0 : enchantment.getLevel() ** 2 + 1;
+        breakTime = Math.ceil(60 / (axeSpeeds[tier] + efficiency)) + 6;
+    }
+    if (slot !== 36 + index || inv.getSelectedHotbarSlotIndex() !== index) {
+        log("DEBUG", () => `Selected ${itemId(stack)} for ${kind}.`);
+    }
+    if (slot !== 36 + index) inv.swapHotbar(slot, index);
+    inv.setSelectedHotbarSlotIndex(index);
+    return true;
+}
+
+/**
+ * Replace an ineligible/worn attack tool without losing its intended role.
+ */
+function maintainAttackTool() {
+    const slot = 36 + inv.getSelectedHotbarSlotIndex();
+    const stack = inv.getSlot(slot);
+    if (activeTool !== "axe" && itemId(stack) === "minecraft:air") return;
+    if (usableTool(stack, attackToolIds(activeTool))) return;
+    setKey("key.attack", false);
+    log(
+        "DEBUG",
+        () => `Retired ${itemId(stack)} at ${stack.getMaxDamage() - stack.getDamage()} durability.`,
+    );
+    if (selectAttackTool(activeTool)) setKey("key.attack", true);
+}
+
+// ============================================================================
+// 09. Route guards, movement and precision centering
+// ============================================================================
+
+/**
+ * Print physical world X/Y/Z even when internal route axes are rotated.
+ */
+function location() {
+    const [x, z] = toWorldPoint(p.getX(), p.getZ());
+    return `X=${x.toFixed(2)} Y=${p.getY().toFixed(2)} Z=${z.toFixed(2)}`;
+}
+
+/**
+ * Test that route-block X lies on an exact mapped row.
+ */
+function isRowX(x) {
+    return x >= firstRowX && x <= xEast && (x - firstRowX) % rowSpace === 0;
+}
+
+/**
+ * Test that route-block Z lies on an exact mapped tree position.
+ */
+function isTreeZ(z) {
+    const firstTreeZ = zNorth + firstTreeDist;
+    return z >= firstTreeZ && z <= zSouth - firstTreeDist && (z - firstTreeZ) % treeSpace === 0;
+}
+
+/**
+ * Test that feet Y is one of the configured harvest floors.
+ */
+function isFarmFloor(y) {
+    const offset = y - firstLevel;
+    return offset >= 0 && offset < farmNumberLevel * levelSpace && offset % levelSpace === 0;
+}
+
+/**
+ * Require a valid active floor and the player still standing on that floor.
+ */
+function checkFarmFloor() {
+    if (!isFarmFloor(currentY)) {
+        const floors = Array.from(
+            { length: farmNumberLevel },
+            (_, index) => firstLevel + index * levelSpace,
+        );
+        throw new Error(
+            `Y=${currentY} is outside the configured farm floors (${floors.join(", ")}). Player Y=${p.getY()}`,
+        );
+    }
+    if (Math.floor(p.getY()) !== currentY) {
+        throw new Error(`Player left the active farm floor Y=${currentY}. Player Y=${p.getY()}`);
+    }
+}
+
+/**
+ * Check per-axis route X/Z error against the supplied center tolerance.
+ */
+function atBlockCenter(x, z, tolerance) {
+    return (
+        Math.abs(p.getX() - (x + 0.5)) <= tolerance && Math.abs(p.getZ() - (z + 0.5)) <= tolerance
+    );
+}
+
+/**
+ * Require a valid floor, mapped tree and accepted action center.
+ */
+function checkTreeCenter(z) {
+    checkFarmFloor();
+    if (!isRowX(currentRow) || !isTreeZ(z) || !atBlockCenter(currentRow, z, treeCenterTolerance)) {
+        throw new Error(
+            `Expected tree center at X=${currentRow + 0.5}, Y=${currentY}, Z=${z + 0.5}`,
+        );
+    }
+}
+
+/**
+ * Move to the mapped center only when needed, then verify the action guard.
+ */
+function ensureTreeCenter(z) {
+    checkFarmFloor();
+    if (!isRowX(currentRow) || !isTreeZ(z)) {
+        throw new FatalRunError(`Tree is outside the farm grid at X=${currentRow}, Z=${z}`);
+    }
+    if (!atBlockCenter(currentRow, z, treeCenterTolerance)) {
+        releaseInputs();
+        log(
+            "DEBUG",
+            () => `Adjusting to tree center X=${currentRow + 0.5}, Y=${currentY}, Z=${z + 0.5}.`,
+        );
+        walkTo(currentRow, z, true);
+    }
+    checkTreeCenter(z);
+}
+
+/**
+ * Aim at a route block center through the position-target lookAt overload.
+ */
+function lookAtCenter(x, z) {
+    // Look at the center of a block
+    p.lookAt(x + 0.5, p.getY() + 1.5, z + 0.5);
+}
+
+/**
+ * Release movement, settle cardinal yaw and verify yaw/pitch before proceeding.
+ */
+function snapToCardinal(yaw) {
+    setKey("key.forward", false);
+    setKey("key.sprint", false);
+    setKey("key.attack", false);
+    for (let tick = 0; tick < CARDINAL_SNAP_TICKS; tick++) {
+        p.lookAt(yaw, 0);
+        waitTicks();
+    }
+    checkFarmFloor();
+    const error = ((((p.getYaw() - yaw) % 360) + 540) % 360) - 180;
+    if (
+        !Number.isFinite(error) ||
+        !Number.isFinite(p.getPitch()) ||
+        Math.abs(error) > 0.1 ||
+        Math.abs(p.getPitch()) > 0.1
+    ) {
+        throw new Error(
+            `Cardinal heading did not settle. Expected yaw=${yaw}, pitch=0; actual yaw=${p.getYaw()}, pitch=${p.getPitch()}.`,
+        );
+    }
+    log("DEBUG", () => `Snapped to cardinal yaw=${yaw}, pitch=0 before row movement.`);
+}
+
+/**
+ * Use bounded one-tick correction taps and released-input settling. Preserve row aim,
+ * tolerance-dependent crouch and finally-based cleanup.
+ */
+function walkToTreeCenter(x, z, tolerance = treeCenterTolerance) {
+    const y = Math.floor(p.getY());
+    const maxSteps =
+        12 +
+        Math.ceil(
+            Math.hypot(p.getX() - (x + 0.5), p.getZ() - (z + 0.5)) *
+                (tolerance < treeCenterTolerance ? 24 : 12),
+        );
+    releaseInputs();
+    try {
+        waitTicks(TREE_SETTLE_TICKS);
+        if (atBlockCenter(x, z, tolerance)) return;
+        log(
+            "DEBUG",
+            () =>
+                `Recentering to X=${x + 0.5}, Z=${z + 0.5}, tolerance +/-${tolerance} on X/Z, from ${location()}.`,
+        );
+        // Keep looking along the row, including when taking a small step backward.
+        // Turning 180 degrees for each correction caused the visible front/back twitch.
+        snapToCardinal(dir * 180);
+        for (let step = 0; !atBlockCenter(x, z, tolerance); step++) {
+            if (levelShiftActive)
+                logLevelShift(
+                    "DEBUG",
+                    `Correction tap ${step}/${maxSteps}: target=${x + 0.5},${z + 0.5}`,
+                    currentY,
+                    currentY + levelSpace,
+                );
+            checkFarmFloor();
+            if (step >= maxSteps || Math.floor(p.getY()) !== y) {
+                throw new Error(`Could not reach tree X=${x}, Z=${z} on Y=${y}`);
+            }
+            const dx = x + 0.5 - p.getX();
+            const dz = z + 0.5 - p.getZ();
+            const alongRow = 1 - 2 * dir;
+            const key =
+                Math.abs(dz) >= Math.abs(dx)
+                    ? dz * alongRow > 0
+                        ? "key.forward"
+                        : "key.back"
+                    : dx * alongRow > 0
+                      ? "key.left"
+                      : "key.right";
+            // Tight periodic centering needs shorter travel per tap to avoid overshooting +/-0.10.
+            setKey("key.sneak", tolerance < treeCenterTolerance);
+            setKey(key, true);
+            try {
+                waitTicks(TREE_STEP_TICKS);
+            } finally {
+                setKey(key, false);
+            }
+            waitTicks(TREE_SETTLE_TICKS);
+        }
+        if (!atBlockCenter(x, z, tolerance))
+            throw new Error(`Periodic centering failed at ${location()}`);
+        checkFarmFloor();
+    } finally {
+        releaseInputs();
+    }
+}
+
+/**
+ * Apply stricter row-start centering at a mapped row end or tree.
+ */
+function centerRowStart() {
+    checkFarmFloor();
+    const z = Math.floor(p.getZ());
+    if (!isRowX(currentRow) || !(z === zNorth || z === zSouth || isTreeZ(z))) {
+        throw new FatalRunError(
+            `Invalid row-start centering position at ${location()}. Start from a mapped row end or tree.`,
+        );
+    }
+    log(
+        "DEBUG",
+        () =>
+            `Row-start recentering to X=${currentRow + 0.5}, Z=${z + 0.5}, tolerance +/-${ROW_START_CENTER_TOLERANCE} on X/Z.`,
+    );
+    walkToTreeCenter(currentRow, z, ROW_START_CENTER_TOLERANCE);
+    checkFarmFloor();
+    if (!atBlockCenter(currentRow, z, ROW_START_CENTER_TOLERANCE)) {
+        throw new Error(`Row-start centering failed at ${location()}`);
+    }
+    log("DEBUG", () => `Row-start recentering complete at ${location()}.`);
+}
+
+/**
+ * Walk a bounded coordinate route with optional precision, sprinting and bridge-leaf clearing.
+ * Preserve floor/time guards, transition correction handoff and cleanup.
+ */
+function walkTo(x, z, precise = false, clearBridgeLeaves = false, sprint = false) {
+    if (precise && isRowX(x) && isTreeZ(z)) return walkToTreeCenter(x, z);
+    const tolerance = 0.2;
+    const y = Math.floor(p.getY());
+    const distance = Math.hypot(p.getX() - (x + 0.5), p.getZ() - (z + 0.5));
+    const maxTicks = 60 + Math.ceil(distance * (precise ? 24 : 8)) + (clearBridgeLeaves ? 100 : 0);
+    let ticks = 0;
+    let moving = false;
+    let clearing = false;
+    setKey("key.sprint", false);
+    try {
+        setKey("key.sneak", false);
+        while (!atBlockCenter(x, z, tolerance)) {
+            if (levelShiftActive && Math.hypot(p.getX() - (x + 0.5), p.getZ() - (z + 0.5)) <= 1.5) {
+                logLevelShift(
+                    "DEBUG",
+                    "Near transition destination: switching to bounded settled correction taps",
+                    currentY,
+                    currentY + levelSpace,
+                );
+                walkToTreeCenter(x, z, tolerance);
+                return;
+            }
+            if (ticks >= maxTicks || Math.floor(p.getY()) !== y) {
+                throw new Error(`Could not reach X=${x}, Z=${z} on Y=${y}`);
+            }
+            const rowYaw =
+                isRowX(x) &&
+                Math.abs(p.getX() - (x + 0.5)) <= tolerance &&
+                Math.abs(p.getZ() - (z + 0.5)) > tolerance
+                    ? z + 0.5 > p.getZ()
+                        ? 0
+                        : 180
+                    : null;
+            const bridgeGap =
+                clearBridgeLeaves &&
+                isRowX(x) &&
+                (z === zNorth || z === zSouth) &&
+                Math.abs(p.getX() - (x + 0.5)) <= 0.7 &&
+                Math.abs(p.getZ() - (z + 0.5)) <= firstTreeDist + 0.2;
+            if (bridgeGap) {
+                if (!clearing) {
+                    setKey("key.forward", false);
+                    moving = false;
+                    inv = Player.openInventory();
+                    if (!selectAttackTool("canopy"))
+                        throw new FatalRunError(
+                            "No leaf-clearing tool or empty hand available for the bridge gap",
+                        );
+                    waitTicks(2);
+                    ticks += 2;
+                    clearing = true;
+                    log(
+                        "DEBUG",
+                        () =>
+                            `Clearing leaves toward the ${z === zNorth ? "north" : "south"} bridge at row X=${x}.`,
+                    );
+                }
+                const yaw =
+                    rowYaw === null
+                        ? (Math.atan2(-(x + 0.5 - p.getX()), z + 0.5 - p.getZ()) * 180) / Math.PI
+                        : rowYaw;
+                const pitch = ticks % 12 >= 6 ? 35 : 0;
+                p.lookAt(yaw, pitch);
+                setKey("key.attack", true);
+            } else {
+                if (clearing) setKey("key.attack", false);
+                clearing = false;
+                if (rowYaw !== null) p.lookAt(rowYaw, 0);
+                else lookAtCenter(x, z);
+            }
+            if (!moving) {
+                if (rowYaw !== null) {
+                    snapToCardinal(rowYaw);
+                    ticks += CARDINAL_SNAP_TICKS;
+                    if (bridgeGap) setKey("key.attack", true);
+                }
+                setKey("key.forward", true);
+                moving = true;
+            }
+            if (sprint)
+                setKey("key.sprint", Math.hypot(p.getX() - (x + 0.5), p.getZ() - (z + 0.5)) > 1.5);
+            if (levelShiftActive)
+                logLevelShift(
+                    "DEBUG",
+                    `walkTo tick ${ticks}/${maxTicks}: destination=${x + 0.5},${z + 0.5}; distance=${Math.hypot(p.getX() - (x + 0.5), p.getZ() - (z + 0.5)).toFixed(3)}; forward=${heldKeys.has("key.forward")}`,
+                    currentY,
+                    elevatorTargetY === null ? currentY + levelSpace : elevatorTargetY,
+                );
+            waitTicks();
+            ticks++;
+            if (atBlockCenter(x, z, tolerance)) {
+                setKey("key.forward", false);
+                setKey("key.sprint", false);
+                if (clearBridgeLeaves) setKey("key.attack", false);
+                moving = false;
+                waitTicks(3);
+                ticks += 3;
+            }
+        }
+    } finally {
+        setKey("key.forward", false);
+        setKey("key.sneak", false);
+        setKey("key.sprint", false);
+        if (clearBridgeLeaves) setKey("key.attack", false);
+    }
+}
+
+// ============================================================================
+// 10. Planting, cutting, canopy and staged tree recovery
+// ============================================================================
+
+/**
+ * Keep/load only the configured planting species in hotbar slot 2.
+ */
+function saplingSwitch() {
+    if (saplingIds.includes(itemId(inv.getSlot(37))) && inv.getSlot(37).getCount() > 0) {
+        return true;
+    }
+    for (const id of saplingIds) {
+        const slots = inv.findItem(id);
+        if (slots.length > 0) {
+            inv.swapHotbar(slots[0], 1);
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Perform one guarded empty-hand sapling-removal tick, then restore inventory/slot. Refuse an
+ * unverified empty hand and never sustain mining into the soil.
+ */
+function resetUnconfirmedPlant(z) {
+    // One empty-hand attack tick can remove a sapling without sustaining mining into its dirt.
+    releaseInputs();
+    walkToTreeCenter(currentRow, z, PERIODIC_CENTER_TOLERANCE);
+    inv = Player.openInventory();
+    const selected = inv.getSelectedHotbarSlotIndex();
+    const emptySlot = carriedSlots(inv, false).find(
+        (slot) =>
+            slot !== 37 &&
+            itemId(inv.getSlot(slot)) === "minecraft:air" &&
+            inv.getSlot(slot).getCount() === 0,
+    );
+    if (emptySlot === undefined) {
+        throw new FatalRunError(
+            `Cannot safely reset unconfirmed planting at ${location()}: no empty inventory slot for an empty hand.`,
+        );
+    }
+    const temporarySlot = 3;
+    const temporaryInventorySlot = 36 + temporarySlot;
+    const swapped = emptySlot !== temporaryInventorySlot;
+    if (swapped) inv.swapHotbar(emptySlot, temporarySlot);
+    try {
+        inv.setSelectedHotbarSlotIndex(temporarySlot);
+        waitTicks(3);
+        inv = Player.openInventory();
+        if (
+            inv.getSelectedHotbarSlotIndex() !== temporarySlot ||
+            itemId(inv.getSlot(temporaryInventorySlot)) !== "minecraft:air"
+        ) {
+            throw new FatalRunError(
+                "Empty hand did not settle; refusing planting recovery attack.",
+            );
+        }
+        p.lookAt(dir * 180, 90);
+        waitTicks(3);
+        checkTreeCenter(z);
+        if (
+            Player.openInventory().getSelectedHotbarSlotIndex() !== temporarySlot ||
+            itemId(Player.openInventory().getSlot(temporaryInventorySlot)) !== "minecraft:air"
+        ) {
+            throw new FatalRunError(
+                "Recovery hand changed while aiming; refusing planting recovery attack.",
+            );
+        }
+        log(
+            "INFO",
+            `Planting unconfirmed at X=${currentRow}, Z=${z}. Removing a possible existing sapling with one empty-hand tick, then replanting once more.`,
+        );
+        setKey("key.attack", true);
+        try {
+            waitTicks();
+        } finally {
+            setKey("key.attack", false);
+        }
+        waitTicks(lagTick);
+    } finally {
+        releaseInputs();
+        inv = Player.openInventory();
+        if (swapped) inv.swapHotbar(emptySlot, temporarySlot);
+        inv.setSelectedHotbarSlotIndex(selected);
+    }
+}
+
+/**
+ * Plant only at a guarded mapped center and confirm inventory consumption. Preserve delayed
+ * updates, optional occupied spots, deduplication and one bounded reset/replant.
+ */
+function plantSapling(z, required = true, allowRecovery = true) {
+    const spot = `${currentRow},${currentY},${z}`;
+    if (plantedTreeSpots.has(spot)) {
+        log("DEBUG", () => `Planting already confirmed at ${spot} during this run.`);
+        return true;
+    }
+    for (let attempt = 1; attempt <= PLANT_ATTEMPTS; attempt++) {
+        releaseInputs();
+        ensureTreeCenter(z);
+        inv = Player.openInventory();
+        if (!saplingSwitch()) {
+            if (required) throw new FatalRunError("Out of saplings");
+            log(
+                "DEBUG",
+                `No trunk was cut at ${spot} and no saplings are available. Continuing past this unconfirmed spot.`,
+            );
+            return false;
+        }
+        inv.setSelectedHotbarSlotIndex(1);
+        waitTicks(3);
+        p.lookAt(dir * 180, 90);
+        waitTicks(3);
+        checkTreeCenter(z);
+        const before = Player.openInventory().getSlot(37);
+        const id = itemId(before);
+        const count = before.getCount();
+        if (
+            !saplingIds.includes(id) ||
+            count <= 0 ||
+            Player.openInventory().getSelectedHotbarSlotIndex() !== 1
+        ) {
+            throw new Error("Planting slot did not settle with a supported sapling selected.");
+        }
+        log(
+            "DEBUG",
+            () =>
+                `Plant attempt ${attempt}/${PLANT_ATTEMPTS} at ${spot}, item=${id}, count=${count}, pitch=90.`,
+        );
+        let placed = false;
+        setKey("key.use", true);
+        try {
+            for (let tick = 0; tick < PLANT_USE_TICKS; tick++) {
+                checkTreeCenter(z);
+                p.lookAt(dir * 180, 90);
+                waitTicks();
+                const after = Player.openInventory().getSlot(37);
+                if (itemId(after) !== id || after.getCount() < count) break;
+            }
+        } finally {
+            setKey("key.use", false);
+            // Continue observing with use released; never issue another placement during this wait.
+            for (let tick = 0; tick < PLANT_CONFIRM_TICKS; tick++) {
+                const stack = Player.openInventory().getSlot(37);
+                if (
+                    (itemId(stack) === id && stack.getCount() < count) ||
+                    (itemId(stack) === "minecraft:air" && stack.getCount() === 0)
+                )
+                    break;
+                waitTicks();
+            }
+            const after = Player.openInventory().getSlot(37);
+            placed =
+                (itemId(after) === id && after.getCount() < count) ||
+                (itemId(after) === "minecraft:air" && after.getCount() === 0);
+            if (placed) {
+                plantedTreeSpots.add(spot);
+                plantedSapling++;
+                log(
+                    "DEBUG",
+                    () =>
+                        `Planting confirmed at ${spot}: ${id} count ${count} â†’ ${after.getCount()}.`,
+                );
+            }
+        }
+        if (placed) return true;
+        if (!required) {
+            log(
+                "DEBUG",
+                `No trunk was cut at ${spot} and planting consumed no sapling. The spot may already be planted; continuing without counting a new planting.`,
+            );
+            return false;
+        }
+        log(
+            "INFO",
+            `Plant attempt ${attempt} did not consume a sapling at ${spot}. Re-aiming straight down and retrying.`,
+        );
+        waitTicks(lagTick);
+    }
+    if (required && allowRecovery) {
+        resetUnconfirmedPlant(z);
+        return plantSapling(z, true, false); // One recovery per call; subsequent failure remains strict.
+    }
+    throw new Error(
+        `Planting was not confirmed at ${spot} after ${PLANT_ATTEMPTS} attempts${allowRecovery ? "" : " following one empty-hand reset"}. The spot may be occupied or placement may be blocked.`,
+    );
+}
+
+/**
+ * Clear approach leaves and infer a trunk through movement/collision without block-state reads.
+ */
+function reachLog(z) {
+    // Clear leaves and infer a trunk from movement near the block edge.
+    const edge = z + dir;
+    const sign = 1 - 2 * dir;
+    if ((edge - p.getZ()) * sign <= 0.15) {
+        return false;
+    }
+    const clearLeaves = selectAttackTool("leaf");
+
+    snapToCardinal(dir * 180);
+    setKey("key.attack", clearLeaves);
+    setKey("key.forward", true);
+    try {
+        if (clearLeaves) {
+            setKey("key.sprint", true);
+            waitTicks();
+            setKey("key.sprint", false);
+        }
+        for (let ticks = 0; (edge - p.getZ()) * sign > 0.35; ticks++) {
+            checkFarmFloor();
+            if (ticks >= 100) {
+                throw new ApproachBlockedError(
+                    `Could not approach tree at X=${currentRow}, Z=${z}`,
+                );
+            }
+            waitTicks();
+        }
+        // One final tick is the middle ground between the old overshoot and immediate braking.
+        waitTicks(TREE_APPROACH_FINISH_TICKS);
+    } finally {
+        setKey("key.forward", false);
+        setKey("key.attack", false);
+        setKey("key.sprint", false);
+    }
+    waitTicks(3);
+    return (edge - p.getZ()) * sign > 0.15;
+}
+
+/**
+ * Retreat within the mapped row before bounded shallow obstruction clearing.
+ */
+function clearApproachObstruction(z) {
+    releaseInputs();
+    try {
+        checkFarmFloor();
+        const sign = 1 - 2 * dir;
+        const edge = z + dir;
+        const gap = (edge - p.getZ()) * sign;
+        const retreatZ = p.getZ() - sign * OBSTRUCTION_RETREAT;
+        if (
+            !isRowX(currentRow) ||
+            !isTreeZ(z) ||
+            gap <= 0.35 ||
+            gap > treeSpace + 0.5 ||
+            Math.abs(p.getX() - (currentRow + 0.5)) > treeCenterTolerance ||
+            retreatZ < zNorth + 0.5 ||
+            retreatZ > zSouth + 0.5
+        ) {
+            throw new FatalRunError(
+                `Cannot safely clear early obstruction for tree Z=${z} at ${location()}. Inspect the row manually.`,
+            );
+        }
+        log(
+            "INFO",
+            `Early obstruction before tree Z=${z} at ${location()}. Backing up ${OBSTRUCTION_RETREAT} blocks for bounded axe clearing.`,
+        );
+        walkTo(currentRow, retreatZ - 0.5);
+        releaseInputs();
+        const anchorX = p.getX(),
+            anchorZ = p.getZ();
+        inv = Player.openInventory();
+        selectAttackTool("axe");
+        const cutTicks = Math.min(120, Math.ceil(breakTime * 2));
+        for (const pitch of [OBSTRUCTION_LOW_PITCH, 0]) {
+            p.lookAt(dir * 180, pitch);
+            waitTicks(3);
+            setKey("key.attack", true);
+            try {
+                for (let tick = 0; tick < cutTicks; tick++) {
+                    checkFarmFloor();
+                    if (Math.hypot(p.getX() - anchorX, p.getZ() - anchorZ) > 0.3) {
+                        throw new FatalRunError(
+                            `Displaced during obstruction clearing at ${location()}. Inspect the row manually.`,
+                        );
+                    }
+                    p.lookAt(dir * 180, pitch);
+                    waitTicks();
+                }
+            } finally {
+                setKey("key.attack", false);
+            }
+        }
+        log(
+            "INFO",
+            `Bounded obstruction clearing finished for tree Z=${z}; retrying the approach to check passage.`,
+        );
+    } finally {
+        releaseInputs();
+    }
+}
+
+/**
+ * Wait the selected axe duration for a log count, checking tree center when requested.
+ */
+function cutFor(logs, z) {
+    for (let work = 0; work < logs; work += 1 / breakTime) {
+        if (z !== undefined) checkTreeCenter(z);
+        waitTicks();
+    }
+    if (z !== undefined) checkTreeCenter(z);
+}
+
+/**
+ * Retain the angled lower-trunk cut and exact inherited duration.
+ */
+function cutLowerLogs() {
+    selectAttackTool("axe");
+    p.lookAt(dir * 180 + 6, 35); // Offset the aim to avoid the glass pane.
+    setKey("key.attack", true);
+    cutFor(2);
+    setKey("key.attack", false);
+}
+
+/**
+ * Walk continuously into the freshly cut trunk gap and settle before precise actions.
+ */
+function advanceIntoCutTree(z) {
+    // Collision leaves the player about 0.8 blocks before the center. Once the
+    // lower logs are cut, cover that gap in one walk instead of stop/start taps.
+    // Empty spots never enter this path; lateral/reverse corrections stay in ensureTreeCenter.
+    const sign = 1 - 2 * dir;
+    if (
+        atBlockCenter(currentRow, z, treeCenterTolerance) ||
+        Math.abs(p.getX() - (currentRow + 0.5)) > treeCenterTolerance ||
+        (z + 0.5 - p.getZ()) * sign <= treeCenterTolerance
+    )
+        return;
+    const y = Math.floor(p.getY());
+    releaseInputs();
+    try {
+        snapToCardinal(dir * 180);
+        setKey("key.forward", true);
+        let ticks = 0;
+        do {
+            checkFarmFloor();
+            if (
+                ticks >= CUT_TREE_ADVANCE_MAX_TICKS ||
+                Math.floor(p.getY()) !== y ||
+                Math.abs(p.getX() - (currentRow + 0.5)) > treeCenterTolerance
+            ) {
+                throw new Error(
+                    `Could not advance into cut tree X=${currentRow}, Z=${z} on Y=${y}`,
+                );
+            }
+            waitTicks();
+            ticks++;
+        } while ((z + 0.5 - p.getZ()) * sign > treeCenterTolerance + CUT_TREE_BRAKE_MARGIN);
+        setKey("key.forward", false);
+        waitTicks(TREE_SETTLE_TICKS);
+        checkFarmFloor();
+    } finally {
+        releaseInputs();
+    }
+}
+
+/**
+ * Cut upward for the inherited four-log duration with center guards and finally release.
+ */
+function cutUpperLogs(z) {
+    selectAttackTool("axe");
+    ensureTreeCenter(z);
+    p.lookAt(dir * 180, -90);
+    setKey("key.attack", true);
+    try {
+        cutFor(4, z);
+    } finally {
+        setKey("key.attack", false);
+    }
+}
+
+/**
+ * Run a timed canopy pass at fixed pitch, optionally spinning while centered.
+ */
+function attackCanopy(ticks, treeZ, pitch, spin) {
+    releaseInputs();
+    ensureTreeCenter(treeZ);
+    inv = Player.openInventory();
+    if (!selectAttackTool("canopy")) return;
+    waitTicks(2);
+    try {
+        for (let tick = 0; tick < ticks; tick++) {
+            checkTreeCenter(treeZ);
+            const yaw = (dir * 180 + (spin ? tick * CANOPY_SPIN_DEGREES_PER_TICK : 0)) % 360;
+            p.lookAt(yaw, pitch);
+            setKey("key.attack", true);
+            if (spin && tick % Math.ceil(360 / CANOPY_SPIN_DEGREES_PER_TICK) === 0) {
+                log(
+                    "DEBUG",
+                    () => `Canopy spin at Z=${treeZ}, pitch=${pitch}, tick=${tick}/${ticks}.`,
+                );
+            }
+            waitTicks();
+        }
+        checkTreeCenter(treeZ);
+    } finally {
+        setKey("key.attack", false);
+    }
+}
+
+/**
+ * Run the existing multi-pitch leaf passes and restore cardinal row aim.
+ */
+function clearCanopy(z) {
+    log(
+        "DEBUG",
+        () =>
+            `Starting fast overhead leaf spin at X=${currentRow}, Y=${currentY}, Z=${z}. Leaf goal=${LEAF_GOAL}; ${LEAF_GOAL === "leaf_blocks" ? "Silk Touch tools take priority" : "available hoes take priority"}.`,
+    );
+    attackCanopy(CANOPY_OVERHEAD_TICKS, z, -90, false);
+    const ticks = Math.ceil((360 * CANOPY_SPIN_TURNS) / CANOPY_SPIN_DEGREES_PER_TICK);
+    for (const pitch of [-70, -45]) {
+        attackCanopy(ticks, z, pitch, true);
+    }
+    attackCanopy(Math.ceil(360 / CANOPY_SPIN_DEGREES_PER_TICK), z, CANOPY_FINAL_PITCH, true);
+    snapToCardinal(dir * 180);
+    checkTreeCenter(z);
+    log("DEBUG", () => `Completed overhead leaf spin at X=${currentRow}, Y=${currentY}, Z=${z}.`);
+}
+
+/**
+ * Escalate current-tree, verified previous-tree, then row-entry recovery. Return whether the
+ * caller must replay traversal; it retains completion and pending-cut state.
+ */
+function recoverTreePosition(z, lastValidTreeZ, stage = 1) {
+    releaseInputs();
+    checkFarmFloor();
+    if (stage === 1) {
+        log("INFO", `Recovery 1/3: retry at current tree X=${currentRow}, Z=${z}.`);
+        ensureTreeCenter(z);
+        return false;
+    }
+    const entryZ = dir === 0 ? zNorth : zSouth;
+    if (stage === 2) {
+        // Only step back to a spot actually completed in this row; never assume the path is clear.
+        const previousZ = z - treeSpace * (1 - 2 * dir);
+        const verifiedPrevious = lastValidTreeZ === previousZ && isTreeZ(previousZ);
+        const fallbackZ = verifiedPrevious ? previousZ : entryZ;
+        log(
+            "INFO",
+            `Recovery 2/3: returning to ${verifiedPrevious ? "previous cleared tree" : "row entry (no previous cleared tree)"} Z=${fallbackZ}, then retrying Z=${z}.`,
+        );
+        walkTo(currentRow, fallbackZ, verifiedPrevious, !verifiedPrevious);
+        if (verifiedPrevious) checkTreeCenter(fallbackZ);
+        return false;
+    }
+    log(
+        "INFO",
+        `Recovery 3/3: returning along the cleared row to entry Z=${entryZ}, then restarting this row.`,
+    );
+    walkTo(currentRow, entryZ, false, true);
+    if (!atBlockCenter(currentRow, entryZ, treeCenterTolerance)) {
+        throw new Error(`Could not verify row-entry recovery at X=${currentRow}, Z=${entryZ}.`);
+    }
+    centerRowStart();
+    return true;
+}
+
+/**
+ * Count each spot once, performing periodic recentering before recording completion.
+ */
+function completeTreeSpot(z) {
+    const key = `${currentRow},${currentY},${z}`;
+    if (completedTreeSpotKeys.has(key)) return;
+    if ((completedTreeSpots + 1) % RECENTER_EVERY_SPOTS === 0) {
+        log(
+            "DEBUG",
+            () =>
+                `Recentering at tree spot ${completedTreeSpots + 1} (harvested or empty), tolerance +/-${PERIODIC_CENTER_TOLERANCE} on X/Z.`,
+        );
+        walkToTreeCenter(currentRow, z, PERIODIC_CENTER_TOLERANCE);
+        checkFarmFloor();
+        if (!atBlockCenter(currentRow, z, PERIODIC_CENTER_TOLERANCE)) {
+            throw new Error(
+                `Expected periodic center +/-${PERIODIC_CENTER_TOLERANCE} at X=${currentRow + 0.5}, Z=${z + 0.5}`,
+            );
+        }
+        log(
+            "DEBUG",
+            () =>
+                `Recentered after ${completedTreeSpots + 1} tree spots to +/-${PERIODIC_CENTER_TOLERANCE} on X/Z at ${location()}.`,
+        );
+    }
+    completedTreeSpotKeys.add(key);
+    completedTreeSpots++;
+}
+
+// ============================================================================
+// 11. Resumable inventory bridge disposal and cleared-route return
+// ============================================================================
+
+/**
+ * Require the active floor and saved bridge center before discarding.
+ */
+function checkInventoryDropSpot() {
+    checkFarmFloor();
+    if (
+        inventoryDropTrip === null ||
+        !atBlockCenter(inventoryDropTrip.x, inventoryDropTrip.z, treeCenterTolerance)
+    ) {
+        throw new Error("Player left the inventory drop spot on the entry-side bridge.");
+    }
+}
+
+/**
+ * Settle eye-level aim, drop a stack/item and confirm the inventory change.
+ */
+function dropInventoryItem(slot, wholeStack) {
+    checkInventoryDropSpot();
+    releaseInputs();
+    for (let tick = 0; tick < DROP_AIM_SETTLE_TICKS; tick++) {
+        p.lookAt(inventoryDropTrip.dropYaw, 0);
+        waitTicks();
+        checkInventoryDropSpot();
+    }
+    const yawError = ((p.getYaw() - inventoryDropTrip.dropYaw + 540) % 360) - 180;
+    if (Math.abs(p.getPitch()) > 1 || Math.abs(yawError) > 1) {
+        throw new Error(
+            `Discard aim did not settle at eye level. Yaw=${p.getYaw()}, pitch=${p.getPitch()}.`,
+        );
+    }
+    observeInventory();
+    const inventory = Player.openInventory();
+    const id = itemId(inventory.getSlot(slot));
+    const count = inventory.getSlot(slot).getCount();
+    inventory.dropSlot(slot, wholeStack);
+    for (let tick = 0; tick < 20; tick++) {
+        waitTicks();
+        checkInventoryDropSpot();
+        const stack = Player.openInventory().getSlot(slot);
+        if (itemId(stack) !== id || stack.getCount() < count) {
+            log("DEBUG", () => `Dropped ${wholeStack ? count : 1} ${id} from slot ${slot}.`);
+            return;
+        }
+    }
+    throw new Error(`Drop was not confirmed for ${id} in slot ${slot}.`);
+}
+
+/**
+ * Discard logs, goal-appropriate leaf blocks, excess apples, worn tools and saplings in order.
+ * Keep apple/durability/free-slot boundaries and all checks.
+ */
+function discardInventoryItems() {
+    let inventory = Player.openInventory();
+    for (const slot of carriedSlots(inventory)) {
+        if (isLog(itemId(inventory.getSlot(slot)))) dropInventoryItem(slot, true);
+    }
+    if (LEAF_GOAL === "leaf_blocks") {
+        inventory = Player.openInventory();
+        for (const slot of carriedSlots(inventory)) {
+            if (/^minecraft:[a-z_]+_leaves$/.test(itemId(inventory.getSlot(slot))))
+                dropInventoryItem(slot, true);
+        }
+    }
+
+    inventory = Player.openInventory();
+    const appleSlots = carriedSlots(inventory)
+        .filter((slot) => itemId(inventory.getSlot(slot)) === "minecraft:apple")
+        .sort((a, b) => inventory.getSlot(b).getCount() - inventory.getSlot(a).getCount());
+    let appleReserve = APPLES_TO_KEEP;
+    for (const slot of appleSlots) {
+        const count = Player.openInventory().getSlot(slot).getCount();
+        const keep = Math.min(appleReserve, count);
+        appleReserve -= keep;
+        if (keep === 0) {
+            dropInventoryItem(slot, true);
+        } else {
+            for (let excess = count - keep; excess > 0; excess--) dropInventoryItem(slot, false);
+        }
+    }
+
+    inventory = Player.openInventory();
+    for (const slot of carriedSlots(inventory)) {
+        const stack = inventory.getSlot(slot);
+        if (
+            (axeIds.includes(itemId(stack)) || LEAF_PRIORITY.includes(itemId(stack))) &&
+            stack.getMaxDamage() - stack.getDamage() < MIN_DURABILITY
+        ) {
+            dropInventoryItem(slot, true);
+        }
+    }
+
+    inventory = Player.openInventory();
+    const saplingSlots = carriedSlots(inventory, false)
+        .filter((slot) => saplingIds.includes(itemId(inventory.getSlot(slot))))
+        .sort((a, b) => inventory.getSlot(a).getCount() - inventory.getSlot(b).getCount());
+    for (const slot of saplingSlots) {
+        if (freeInventorySlots(Player.openInventory()) >= FREE_SLOTS_AFTER_CLEANUP) break;
+        dropInventoryItem(slot, true);
+    }
+    const free = freeInventorySlots(Player.openInventory());
+    inventoryWasFull = free === 0;
+    log("INFO", `Inventory cleanup complete. Free slots=${free}. ${sessionCollectionSummary()}.`);
+    if (free < FREE_SLOTS_AFTER_CLEANUP) {
+        throw new FatalRunError(
+            `Cleanup left only ${free} free slots. Need ${FREE_SLOTS_AFTER_CLEANUP}; no more permitted saplings to discard.`,
+        );
+    }
+}
+
+/**
+ * Retrace one saved return axis with the existing bounds, alignment and cleanup.
+ */
+function walkInventoryReturnAxis(axis, target) {
+    // One continuous cardinal walk per return leg. Never dispatch to tree-centering taps.
+    releaseInputs();
+    try {
+        waitTicks(TREE_SETTLE_TICKS);
+        checkFarmFloor();
+        const read = () => (axis === "x" ? p.getX() : p.getZ());
+        const side = () => (axis === "x" ? p.getZ() : p.getX());
+        const anchor = side();
+        const delta = target - read();
+        if (Math.abs(delta) <= treeCenterTolerance) return;
+        const sign = delta > 0 ? 1 : -1;
+        const yaw = axis === "x" ? (sign > 0 ? -90 : 90) : sign > 0 ? 0 : 180;
+        const maxTicks = 60 + Math.ceil(Math.abs(delta) * 12);
+        snapToCardinal(yaw);
+        setKey("key.forward", true);
+        for (let ticks = 0; (target - read()) * sign > treeCenterTolerance; ticks++) {
+            checkFarmFloor();
+            if (ticks >= maxTicks || Math.abs(side() - anchor) > treeCenterTolerance) {
+                throw new FatalRunError(
+                    `Inventory return ${axis.toUpperCase()} leg blocked or displaced at ${location()}; target=${target}. Inspect the route before restarting.`,
+                );
+            }
+            waitTicks();
+        }
+        setKey("key.forward", false);
+        waitTicks(TREE_SETTLE_TICKS);
+        checkFarmFloor();
+        if (
+            Math.abs(target - read()) > treeCenterTolerance ||
+            Math.abs(side() - anchor) > treeCenterTolerance
+        ) {
+            throw new FatalRunError(
+                `Inventory return did not settle at ${axis.toUpperCase()}=${target}: ${location()}. Inspect the route before restarting.`,
+            );
+        }
+    } finally {
+        releaseInputs();
+    }
+}
+
+/**
+ * Run/retry saved entry-bridge discard and cleared-route return phases. Retain the saved
+ * tree/phase across interruptions; never choose the nearest uncleared exit.
+ */
+function cleanupInventory(treeZ) {
+    if (inventoryDropTrip === null) {
+        if (!inventoryWasFull && freeInventorySlots(Player.openInventory()) > 0) return;
+        ensureTreeCenter(treeZ);
+        releaseInputs();
+        eat();
+        inventoryDropTrip = {
+            // Retrace the harvested part of this row to its entry side, never the nearest end.
+            x: currentRow + (currentRow === firstRowX ? rowSpace / 2 : -rowSpace / 2),
+            z: dir === 0 ? zNorth : zSouth,
+            dropYaw: dir * 180,
+            failures: 0,
+            treeZ,
+            phase: "entry",
+        };
+        log(
+            "INFO",
+            `Inventory full. Retracing cleared row to ${dir === 0 ? "north" : "south"} entry-side bridge: X=${inventoryDropTrip.x + 0.5}, Z=${inventoryDropTrip.z + 0.5}.`,
+        );
+    }
+    while (inventoryDropTrip !== null) {
+        try {
+            checkFarmFloor();
+            const trip = inventoryDropTrip;
+            if (trip.phase === "entry") {
+                walkTo(currentRow, trip.z, false, true, true);
+                trip.phase = "discard";
+            }
+            if (trip.phase === "discard") {
+                walkTo(trip.x, trip.z, true, false, true);
+                releaseInputs();
+                checkInventoryDropSpot();
+                p.lookAt(trip.dropYaw, 0);
+                log("DEBUG", "At entry-side bridge drop spot, facing into the farm at eye level.");
+                discardInventoryItems();
+                trip.phase = "return to row";
+            }
+            if (trip.phase === "return to row") {
+                // Retrace the bridge leg, then the cleared row to the saved tree.
+                walkInventoryReturnAxis("z", trip.z + 0.5);
+                walkInventoryReturnAxis("x", currentRow + 0.5);
+                if (!atBlockCenter(currentRow, trip.z, treeCenterTolerance)) {
+                    throw new FatalRunError(
+                        `Inventory return is not aligned with row X=${currentRow + 0.5} at ${location()}.`,
+                    );
+                }
+                trip.phase = "return to tree";
+            }
+            if (trip.phase === "return to tree") {
+                if (Math.abs(p.getX() - (currentRow + 0.5)) > treeCenterTolerance) {
+                    throw new FatalRunError(
+                        `Inventory return left row X=${currentRow + 0.5} at ${location()}.`,
+                    );
+                }
+                walkInventoryReturnAxis("z", trip.treeZ + 0.5);
+                checkTreeCenter(trip.treeZ);
+                inventoryDropTrip = null;
+                log("DEBUG", `Returned to tree Z=${trip.treeZ} after inventory cleanup.`);
+            }
+        } catch (error) {
+            releaseInputs();
+            if (isRunInterruption(error)) throw error;
+            if (++inventoryDropTrip.failures >= INVENTORY_TRIP_RETRY_LIMIT) {
+                throw new FatalRunError(
+                    `Inventory trip failed ${inventoryDropTrip.failures} times during ${inventoryDropTrip.phase} at ${location()}: ${error}. Inspect the cleared return route before restarting.`,
+                );
+            }
+            log(
+                "INFO",
+                `Inventory trip interrupted during ${inventoryDropTrip.phase}: ${error}. Retrying this step.`,
+            );
+            workingRow = false;
+            try {
+                waitTicks(rowRetryTicks);
+            } finally {
+                workingRow = true;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 12. Supply-chest transfer and accounting rebasing
+// ============================================================================
+
+/**
+ * Mark refill accounting, transfer supplies and rebase counts even after partial failure.
+ */
+function refillSapling() {
+    observeInventory();
+    refillingSaplings = true;
+    try {
+        refillSupplies();
+    } finally {
+        try {
+            // Rebase after supply transfers, including a partially completed refill.
+            observeInventory();
+        } finally {
+            refillingSaplings = false;
+        }
+    }
+}
+
+/**
+ * Aim at the explicit world supply point and transfer the inherited stock targets. Keep
+ * per-transfer waits and close the screen on every exit.
+ */
+function refillSupplies() {
+    log("INFO", `Refilling saplings and leaf tools at ${location()}.`);
+    waitTicks(10);
+    const [chestX, chestZ] = toRoutePoint(farm.supplyAim.x, farm.supplyAim.z);
+    p.lookAt(chestX, p.getY() + farm.supplyAim.yOffset, chestZ);
+    waitTicks(lagTick);
+    const slots = Array.from(inv.getSlots("main", "hotbar", "offhand"));
+    const saplingCount = slots.reduce((count, slot) => {
+        const stack = inv.getSlot(slot);
+        return count + (saplingIds.includes(itemId(stack)) ? stack.getCount() : 0);
+    }, 0);
+    let leavesNeeded =
+        leafToolsNeeded -
+        slots.filter((slot) => usableTool(inv.getSlot(slot), LEAF_PRIORITY)).length;
+    let stacksNeeded = Math.floor(saplingStack - saplingCount / 64);
+    let chest;
+    try {
+        p.interact();
+        waitTicks(lagTick);
+        chest = Player.openInventory();
+        const size = { "3 Row Chest": 27, "6 Row Chest": 54 }[String(chest.getType())];
+        if (!size) throw new Error("Supply chest did not open at the lodestone.");
+        for (let slot = 0; slot < size; slot++) {
+            chest = Player.openInventory();
+            const stack = chest.getSlot(slot);
+            if (stacksNeeded > 0 && saplingIds.includes(itemId(stack))) {
+                chest.quick(slot);
+                stacksNeeded--;
+                waitTicks();
+            }
+            if (leavesNeeded > 0 && usableTool(stack, LEAF_PRIORITY)) {
+                chest.quick(slot);
+                leavesNeeded--;
+                waitTicks();
+            }
+        }
+        log(
+            "DEBUG",
+            () =>
+                `Refill finished with ${Math.max(0, stacksNeeded)} sapling stacks and ${Math.max(0, leavesNeeded)} leaf tools still requested.`,
+        );
+    } finally {
+        closeOpenScreen();
+    }
+    waitTicks(lagTick);
+    inv = Player.openInventory();
+}
+
+// ============================================================================
+// 13. Serpentine rows and floor traversal
+// ============================================================================
+
+/**
+ * Identify the terminal mapped tree in the current row direction.
+ */
+function lineFinished() {
+    // Return true if a line is finished, false otherwise
+    if (dir == 1) {
+        return nextLog == zNorth + firstTreeDist;
+    } else {
+        return nextLog == zSouth - firstTreeDist;
+    }
+}
+
+/**
+ * Process/replay a row with pending upper cuts, mandatory planting and per-tree escalation.
+ * Preserve failure/completion state and avoid duplicate recovered work.
+ */
+function farmLine(pendingUpperCuts) {
+    checkFarmFloor();
+    currentZ = Math.floor(p.getZ());
+    if (currentZ == zNorth || currentZ == zSouth) {
+        //Check if you are on the edge of the farm or not
+        nextLog = currentZ + firstTreeDist * (1 - 2 * dir);
+    } else {
+        nextLog = currentZ;
+    }
+    let lastValidTreeZ = null;
+    const treeFailures = new Map(); // Preserve escalation when replaying a row from its entry.
+    const replantRequired = new Set();
+    while (true) {
+        if (!isRowX(currentRow) || !isTreeZ(nextLog)) {
+            throw new Error(`Tree is outside the farm grid at X=${currentRow}, Z=${nextLog}`);
+        }
+        try {
+            if (completedTreeSpotKeys.has(`${currentRow},${currentY},${nextLog}`)) {
+                // Retrace completed spots after a row restart without cutting/replanting/counting twice.
+                walkTo(currentRow, nextLog, true);
+                checkTreeCenter(nextLog);
+                lastValidTreeZ = nextLog;
+                if (lineFinished()) break;
+                nextLog += treeSpace * (1 - 2 * dir);
+                continue;
+            }
+            const grown = reachLog(nextLog);
+            if (grown || pendingUpperCuts.has(nextLog)) replantRequired.add(nextLog);
+            log(
+                "DEBUG",
+                () =>
+                    `Tree X=${currentRow} Y=${currentY} Z=${nextLog}: ${grown ? "trunk detected" : "no trunk detected"}.`,
+            );
+            if (grown) {
+                waitTicks(lagTick);
+                checkFarmFloor();
+                pendingUpperCuts.add(nextLog);
+                plantedTreeSpots.delete(`${currentRow},${currentY},${nextLog}`);
+                cutLowerLogs();
+                advanceIntoCutTree(nextLog);
+            }
+            ensureTreeCenter(nextLog);
+            if (pendingUpperCuts.has(nextLog)) {
+                cutUpperLogs(nextLog);
+                cleanupInventory(nextLog);
+                if (LEAF_GOAL !== "logs") clearCanopy(nextLog);
+                pendingUpperCuts.delete(nextLog);
+            }
+            cleanupInventory(nextLog);
+            if (plantSapling(nextLog, replantRequired.has(nextLog)))
+                replantRequired.delete(nextLog);
+            cleanupInventory(nextLog);
+            checkTreeCenter(nextLog);
+            completeTreeSpot(nextLog);
+            lastValidTreeZ = nextLog;
+            treeFailures.delete(nextLog);
+        } catch (error) {
+            releaseInputs();
+            if (isRunInterruption(error)) throw error;
+            const failures = (treeFailures.get(nextLog) || 0) + 1;
+            treeFailures.set(nextLog, failures);
+            if (failures > TREE_RETRY_LIMIT) {
+                throw new FatalRunError(
+                    `Tree X=${currentRow}, Z=${nextLog} still failed after current-block, previous-tree and row-start recovery at ${location()}: ${error}. Inspect the row before restarting.`,
+                );
+            }
+            log(
+                "INFO",
+                `Tree Z=${nextLog} interrupted at ${location()}: ${error}. Recovery stage ${failures}/${TREE_RETRY_LIMIT}.`,
+            );
+            try {
+                if (error instanceof ApproachBlockedError && failures === 1) {
+                    clearApproachObstruction(nextLog);
+                }
+                if (recoverTreePosition(nextLog, lastValidTreeZ, failures)) {
+                    nextLog = dir === 0 ? zNorth + firstTreeDist : zSouth - firstTreeDist;
+                    lastValidTreeZ = null;
+                    // Keep pending upper cuts, mandatory replanting and failure counts for this row.
+                }
+            } catch (recoveryError) {
+                releaseInputs();
+                if (isRunInterruption(recoveryError)) throw recoveryError;
+                if (failures === TREE_RETRY_LIMIT) {
+                    throw new FatalRunError(
+                        `Row-start recovery failed at ${location()}: ${recoveryError}. Inspect the cleared return path.`,
+                    );
+                }
+                log(
+                    "INFO",
+                    `Recovery stage ${failures} could not finish: ${recoveryError}. The next failed attempt escalates recovery.`,
+                );
+            }
+            continue;
+        }
+        if (lineFinished()) {
+            break;
+        }
+        nextLog = nextLog + treeSpace * (1 - 2 * dir);
+    }
+}
+
+/**
+ * Traverse serpentine rows with the existing entry/harvest/exit retries. Return along the last
+ * cleared row to the elevator walkway.
+ */
+function farmLevel(startX) {
+    for (currentRow = startX; currentRow <= xEast; currentRow += rowSpace) {
+        const rowStartZ = dir === 0 ? zNorth : zSouth;
+        const pendingUpperCuts = new Set();
+        let returnToStart = currentRow !== startX;
+        let harvested = false;
+        let rowCentered = false;
+        let rowCenterFailures = 0;
+        while (true) {
+            try {
+                workingRow = true;
+                checkFarmFloor();
+                if (returnToStart) {
+                    walkTo(currentRow, rowStartZ);
+                    returnToStart = false;
+                }
+                if (!rowCentered) {
+                    try {
+                        centerRowStart();
+                        rowCentered = true;
+                    } catch (error) {
+                        if (isRunInterruption(error)) throw error;
+                        if (++rowCenterFailures >= TREE_RETRY_LIMIT) {
+                            throw new FatalRunError(
+                                `Row-start centering failed ${rowCenterFailures} times at ${location()}: ${error}`,
+                            );
+                        }
+                        throw error;
+                    }
+                }
+                log(
+                    "INFO",
+                    `Working row X=${currentRow}, Y=${currentY}, heading ${dir === 0 ? "south" : "north"}.`,
+                );
+                if (!harvested) {
+                    farmLine(pendingUpperCuts);
+                    harvested = true;
+                }
+                if (currentRow === xEast) {
+                    levelShiftActive = true;
+                    levelShiftStage = "last-row completion travel";
+                    logLevelShift(
+                        "DEBUG",
+                        "Last-row harvest returned; starting final walkway/return travel before floor completion",
+                        currentY,
+                        currentY + levelSpace,
+                    );
+                }
+                walkTo(currentRow, dir === 0 ? zSouth : zNorth, false, true);
+                eat();
+                // Return along the last harvested row before taking the north walkway to the lodestone.
+                if (currentRow === xEast && dir === 0) {
+                    walkTo(currentRow, zNorth, false, true);
+                }
+                log(
+                    "INFO",
+                    `Completed row X=${currentRow}, Y=${currentY}. ${rowStatisticsSummary()}.`,
+                );
+                break;
+            } catch (error) {
+                releaseInputs();
+                if (isRunInterruption(error)) throw error;
+                log(
+                    "INFO",
+                    `Row X=${currentRow} interrupted at ${location()}: ${error}. Retrying the current step.`,
+                );
+            } finally {
+                workingRow = false;
+                levelShiftActive = false;
+            }
+            waitTicks(rowRetryTicks);
+        }
+        dir = (dir + 1) % 2;
+    }
+    log("INFO", `Completed floor Y=${currentY}.`);
+}
+
+// ============================================================================
+// 14. Floor-transition diagnostics and the separate direct-elevator pipeline
+// ============================================================================
+
+/**
+ * Keep INFO transition/retry summaries concise. Read detailed, failure-tolerant metadata
+ * only for DEBUG; suppressed diagnostics perform no extra player/inventory reads.
+ */
+function logLevelShift(level, event, sourceY, targetY) {
+    if (level === "ERROR" && !runStopped) level = "INFO";
+    if (!LOG_LEVELS[level]) return; // Suppressed diagnostics perform no API reads.
+    // INFO keeps a concise phase/retry summary; only DEBUG reads full metadata.
+    if (level !== "DEBUG") {
+        log(level, "Level shift: " + event + "; sourceY=" + sourceY + ", targetY=" + targetY + ".");
+        return;
+    }
+    // Diagnostic reads must not hide the original failure when a player/API disappears.
+    const read = (fn) => {
+        try {
+            return fn();
+        } catch (_) {
+            return "unavailable";
+        }
+    };
+    const y = read(() => p.getY().toFixed(3));
+    const dx = read(() => (p.getX() - (lodestoneX + 0.5)).toFixed(3));
+    const dz = read(() => (p.getZ() - (lodeStoneZ + 0.5)).toFixed(3));
+    log(
+        level,
+        `Level shift [${levelShiftStage}] ${event}; sourceY=${sourceY}, targetY=${targetY}, measuredY=${y}, deltaY=${read(() => (p.getY() - sourceY).toFixed(3))}, X/Z offset=${dx}/${dz}, centered=${read(() => atBlockCenter(lodestoneX, lodeStoneZ, ELEVATOR_XZ_TOLERANCE))}, atTarget=${read(() => Math.abs(p.getY() - targetY) <= ELEVATOR_Y_TOLERANCE)}, jumpRequested=${heldKeys.has("key.jump")}, workingRow=${workingRow}, screenOpen=${read(() => Hud.getOpenScreen() != null)}, inventoryType=${read(() => String(Player.openInventory().getType()))}, yaw/pitch=${read(() => p.getYaw().toFixed(1))}/${read(() => p.getPitch().toFixed(1))}.`,
+    );
+}
+
+/**
+ * Obtain a fresh route-frame player and reject disconnect, death or open screens.
+ */
+function elevatorPlayer() {
+    // Match space-y-test-v1.1: fresh player, explicit health/screen checks.
+    const player = routePlayer(Player.getPlayer());
+    if (player == null) throw new FatalRunError("Elevator: no player (disconnected).");
+    if (player.getHealth() <= 0) throw new FatalRunError("Elevator: player died.");
+    if (Hud.getOpenScreen() != null) throw new Error("Elevator: a screen is open; no jump sent.");
+    return player;
+}
+
+/**
+ * Keep the separate direct-elevator tick pipeline with reset/pause and fresh-player checks.
+ * Merging ordinary waits here would change Space timing and safety behavior.
+ */
+function elevatorTick() {
+    checkReset();
+    if (KeyBind.getPressedKeys().contains(PAUSE_KEY)) pauseRun();
+    elevatorPlayer();
+    Client.waitTick(1); // Deliberately bypass the general inventory/tool/Discord wait pipeline.
+    checkReset();
+    return elevatorPlayer();
+}
+
+/**
+ * Send a direct Space request and synchronize the key cache even when it already agrees.
+ */
+function elevatorJump(down) {
+    // Force the direct key request, even if the cached held state disagrees.
+    KeyBind.keyBind("key.jump", down);
+    if (down) heldKeys.add("key.jump");
+    else heldKeys.delete("key.jump");
+}
+
+/**
+ * Use bounded Space pulses with unchanged settle/hold/response timing. Release on any Y change,
+ * require the expected floor and stop at unsafe height/lateral movement.
+ */
+function takeElevator(targetY) {
+    const sourceY = currentY;
+    let attempt = 0,
+        held = 0;
+    const trace = (level, message) => logLevelShift(level, message, sourceY, targetY);
+    const readY = () => elevatorPlayer().getY();
+    const arrived = () => {
+        if (Math.abs(readY() - targetY) > ELEVATOR_Y_TOLERANCE) return false;
+        elevatorJump(false);
+        currentY = targetY;
+        trace(
+            "INFO",
+            `CORRECT FLOOR confirmed; jump attempt=${attempt}, completed hold=${held}; no more jumps`,
+        );
+        return true;
+    };
+    const centered = () => {
+        const q = elevatorPlayer();
+        return (
+            Math.abs(q.getX() - (lodestoneX + 0.5)) <= ELEVATOR_XZ_TOLERANCE &&
+            Math.abs(q.getZ() - (lodeStoneZ + 0.5)) <= ELEVATOR_XZ_TOLERANCE
+        );
+    };
+    elevatorTargetY = targetY;
+    try {
+        releaseInputs();
+        for (attempt = 1; attempt <= ELEVATOR_MAX_ATTEMPTS; attempt++) {
+            held = 0;
+            levelShiftStage = `elevator attempt ${attempt}/${ELEVATOR_MAX_ATTEMPTS}: prepare`;
+            trace(
+                "INFO",
+                "BEGIN attempt: direct Space/Y test logic; initial try plus five retries",
+            );
+            try {
+                if (arrived()) return;
+                if (Math.abs(readY() - sourceY) > ELEVATOR_Y_TOLERANCE)
+                    throw new FatalRunError(
+                        `Unexpected elevator Y=${readY()}; expected source ${sourceY} or target ${targetY}. No further jumps.`,
+                    );
+                if (!centered()) throw new Error("Elevator center check failed before jump.");
+                elevatorJump(false);
+                // Preserve the approach camera angle, just as the working test does.
+                const jumpAt = Date.now() + ELEVATOR_SETTLE_MS;
+                let settle = 0;
+                while (Date.now() < jumpAt) {
+                    elevatorTick();
+                    trace("DEBUG", `Half-second settle tick ${++settle}; Space released`);
+                    if (arrived()) return;
+                }
+                if (!centered()) throw new Error("Drifted off elevator center during settle.");
+                if (Math.abs(readY() - sourceY) > ELEVATOR_Y_TOLERANCE)
+                    throw new FatalRunError(`Unexpected Y=${readY()} before Space DOWN.`);
+                const baselineY = readY();
+                const holdTicks =
+                    ELEVATOR_JUMP_HOLD_TICKS + (attempt - 1) * ELEVATOR_JUMP_HOLD_INCREMENT_TICKS;
+                let changed = false;
+                const changedY = (stage) => {
+                    const y = readY();
+                    if (Math.abs(y - baselineY) <= 0.001) return false;
+                    elevatorJump(false);
+                    trace(
+                        "DEBUG",
+                        `Y CHANGED during ${stage}: baseline=${baselineY.toFixed(6)}, actual=${y.toFixed(6)}, delta=${(y - baselineY).toFixed(6)}; hold requested/completed=${holdTicks}/${held}; releasing Space and verifying target floor`,
+                    );
+                    return true;
+                };
+                levelShiftStage = `elevator attempt ${attempt}: direct Space DOWN`;
+                trace(
+                    "DEBUG",
+                    `TRY ${attempt}/6: Space DOWN for up to ${holdTicks} ticks; baselineY=${baselineY.toFixed(6)}`,
+                );
+                elevatorJump(true);
+                try {
+                    for (let tick = 0; tick < holdTicks; tick++) {
+                        elevatorTick();
+                        held++;
+                        trace("DEBUG", `HOLD tick ${held}/${holdTicks}`);
+                        if (changedY("hold tick " + held)) {
+                            changed = true;
+                            break;
+                        }
+                        if (!heldKeys.has("key.jump")) break; // Pause must not replay the pulse.
+                    }
+                } finally {
+                    elevatorJump(false);
+                    trace("DEBUG", `Space UP after ${held} completed ticks`);
+                }
+                if (arrived()) return;
+                // The test stops on any Y change; Gaia must wait for the expected +9 floor.
+                for (let tick = 1; tick <= ELEVATOR_WAIT_TICKS; tick++) {
+                    levelShiftStage = `elevator attempt ${attempt}: response ${tick}/${ELEVATOR_WAIT_TICKS}`;
+                    elevatorTick();
+                    trace("DEBUG", "RESPONSE tick: checking Y change and expected next floor");
+                    if (!changed) changed = changedY("response tick " + tick);
+                    if (arrived()) return;
+                    if (!centered())
+                        throw new FatalRunError(
+                            "Left elevator X/Z while waiting for arrival; refusing another jump.",
+                        );
+                }
+                if (Math.abs(readY() - sourceY) > ELEVATOR_Y_TOLERANCE)
+                    throw new FatalRunError(
+                        `Elevator settled at unexpected Y=${readY()}; expected ${targetY}. No further jumps.`,
+                    );
+                throw new Error(
+                    `Jump did not reach Y=${targetY}; anyYChange=${changed}, requested/completed hold=${holdTicks}/${held}`,
+                );
+            } catch (error) {
+                elevatorJump(false);
+                trace("INFO", `FAILED attempt ${attempt}/6: ${error}; completed hold=${held}`);
+                if (isRunInterruption(error)) throw error;
+                if (attempt === ELEVATOR_MAX_ATTEMPTS)
+                    throw new FatalRunError(
+                        `Elevator failed after initial jump and five retries: ${error}`,
+                    );
+                trace("INFO", `RETRY ${attempt}/5 queued; next hold=${attempt + 1} ticks`);
+            }
+        }
+    } finally {
+        try {
+            elevatorJump(false);
+            releaseInputs();
+        } finally {
+            elevatorTargetY = null;
+            trace("DEBUG", "Elevator cleanup complete");
+        }
+    }
+}
+
+/**
+ * Retry a transition phase up to six times; reset/fatal failures escape immediately.
+ */
+function retryLevelShiftStep(label, action, sourceY, targetY) {
+    for (let attempt = 1; attempt <= 6; attempt++) {
+        levelShiftStage = label + " attempt " + attempt + "/6";
+        logLevelShift("DEBUG", "BEGIN step: " + label, sourceY, targetY);
+        try {
+            action();
+            logLevelShift("DEBUG", "DONE step: " + label, sourceY, targetY);
+            return;
+        } catch (error) {
+            releaseInputs();
+            logLevelShift("INFO", "FAILED step: " + error, sourceY, targetY);
+            if (isRunInterruption(error)) throw error;
+            if (attempt === 6)
+                throw new FatalRunError(
+                    label + " failed after initial attempt and five retries: " + error,
+                );
+            logLevelShift("INFO", "RETRY " + attempt + "/5: " + label, sourceY, targetY);
+            waitTicks(10);
+        }
+    }
+}
+
+/**
+ * Approach, elevate, refill and enter the next row as separate retry phases. After confirmed
+ * arrival, later failures never repeat the jump.
+ */
+function moveToNextFloor(targetY) {
+    const sourceY = currentY;
+    levelShiftActive = true;
+    try {
+        if (Math.abs(elevatorPlayer().getY() - targetY) > ELEVATOR_Y_TOLERANCE) {
+            retryLevelShiftStep(
+                "travel to elevator",
+                () => walkTo(lodestoneX, lodeStoneZ),
+                sourceY,
+                targetY,
+            );
+            takeElevator(targetY);
+        } else {
+            currentY = targetY;
+            logLevelShift("INFO", "Already at target floor; skip jump", sourceY, targetY);
+        }
+        // Retry these individually: never repeat an elevator jump after arrival.
+        retryLevelShiftStep("refill after arrival", () => refillSapling(), sourceY, targetY);
+        dir = 0;
+        retryLevelShiftStep("enter next floor", () => walkTo(firstRowX, zNorth), sourceY, targetY);
+        checkFarmFloor();
+        logLevelShift(
+            "INFO",
+            "NEXT FLOOR READY: returning to farmMain to start harvesting",
+            sourceY,
+            targetY,
+        );
+    } finally {
+        levelShiftActive = false;
+    }
+}
+
+// ============================================================================
+// 15. Startup, full-farm loop and shared ownership lifecycle
+// ============================================================================
+
+/**
+ * Validate the start, initialize all per-run state and choose supplies/tools before harvesting.
+ */
+function start() {
+    const x = Math.floor(p.getX());
+    const z = Math.floor(p.getZ());
+    currentY = Math.floor(p.getY());
+    checkFarmFloor();
+    const atEntry = x === xWest && z === zNorth;
+    if (!atEntry && (!isRowX(x) || !(isTreeZ(z) || z === zNorth || z === zSouth))) {
+        throw new Error("Start at the northwest entry, a tree spot, or either end of a farm row.");
+    }
+    if (!["saplings", "leaf_blocks", "logs"].includes(LEAF_GOAL)) {
+        throw new Error("LEAF_GOAL must be saplings, leaf_blocks, or logs.");
+    }
+    dir = z === zNorth ? 0 : z === zSouth ? 1 : Math.floor((p.getYaw() + 450) / 180) % 2;
+    startTime = Date.now();
+    plantedSapling = 0;
+    plantedTreeSpots.clear();
+    completedTreeSpots = 0;
+    completedTreeSpotKeys.clear();
+    inv = Player.openInventory();
+    const initialInventory = readInventorySnapshot(inv);
+    sessionLogs = 0;
+    previousLogCount = initialInventory.logs;
+    sessionSaplings = 0;
+    previousSaplingCount = initialInventory.saplings;
+    sessionLeaves = 0;
+    previousLeafCount = initialInventory.leaves;
+    initializeCompletionPlan(z);
+    refillingSaplings = false;
+    inventoryWasFull = initialInventory.freeSlots === 0;
+    inventoryDropTrip = null;
+    if (!saplingSwitch()) throw new FatalRunError("No supported saplings found");
+    selectAttackTool("axe");
+    equipFood();
+    log("INFO", `Run started at ${location()}. Leaf goal: ${LEAF_GOAL}.`);
+    if (atEntry) walkTo(firstRowX, zNorth);
+    farmMain();
+}
+
+/**
+ * Harvest upward from the selected floor and retain final statistics and /logout.
+ */
+function farmMain() {
+    const topY = firstLevel + (farmNumberLevel - 1) * levelSpace;
+    while (true) {
+        currentY = Math.floor(p.getY());
+        checkFarmFloor();
+        log("INFO", `Starting floor Y=${currentY}.`);
+        levelShiftStage = "harvesting floor";
+        logLevelShift(
+            "DEBUG",
+            "Starting farmLevel; next transition starts only after it returns",
+            currentY,
+            currentY + levelSpace,
+        );
+        farmLevel(Math.floor(p.getX()));
+        levelShiftStage = "floor complete: top-floor decision";
+        logLevelShift(
+            "DEBUG",
+            `farmLevel returned; topY=${topY}; isFinalFloor=${currentY === topY}`,
+            currentY,
+            currentY + levelSpace,
+        );
+        if (currentY === topY) {
+            log(
+                "DEBUG",
+                `Level-shift decision: currentY=${currentY} equals topY=${topY}; final-floor completion selects logout instead of another jump.`,
+            );
+            break;
+        }
+        log("INFO", `Returning to the lodestone for floor Y=${currentY + levelSpace}.`);
+        moveToNextFloor(currentY + levelSpace);
+    }
+    const seconds = Math.floor((Date.now() - startTime) / 1000);
+    log(
+        "INFO",
+        `Farm complete after ${seconds}s. Planted ${plantedSapling} saplings. ${sessionCollectionSummary()}. Logging out.`,
+    );
+    releaseInputs();
+    flushDiscord();
+    levelShiftStage = "final-floor logout";
+    log(
+        "DEBUG",
+        `Sending /logout after final-floor completion: currentY=${currentY}, measuredY=${p.getY()}, topY=${topY}.`,
+    );
+    Chat.say("/logout");
+}
+
+/**
+ * Claim the shared Oak-family lock atomically, preserving live owners and clearing stale ones.
+ * Check known live contexts before replacing legacy Boolean flags.
+ */
+function claimRunLock(lock, owner) {
+    const registry = GlobalVars.getRaw();
+    while (true) {
+        const previous = registry.putIfAbsent(lock, owner);
+        if (previous == null) return true;
+        let live;
+        if (typeof previous.getMainThread === "function") {
+            const thread = previous.getMainThread();
+            live = thread != null && thread.isAlive();
+        } else {
+            // Older versions stored only a Boolean. Check their actual script contexts before replacing it.
+            const file = owner.getFile();
+            live = Array.from(JsMacros.getOpenContexts()).some((other) => {
+                if (other.equals(owner)) return false;
+                const thread = other.getMainThread();
+                const otherFile = other.getFile();
+                const oakVersion =
+                    otherFile != null &&
+                    [
+                        "tree-farm-v6.7.js",
+                        "tree-farm-v6.6.js",
+                        "tree-farm-v6.5.js",
+                        "tree-farm-v6.4.js",
+                        "oak-v10.js",
+                        "spruce-oak-combo-v1.2.js",
+                        "spruce-oak-combo-v1.1.js",
+                        "spruce-oak-combo-v1.js",
+                        "oak-gaia-v6.3.js",
+                        "oak-gaia-v6.2.js",
+                        "oak-gaia-v6.1.js",
+                        "oak-gaia-v6.0.js",
+                        "oak-gaia-v5.1.js",
+                        "oak-gaia-v5.js",
+                        "oak-gaia-v4.js",
+                        "oak-gaia-v3.js",
+                        "oak-gaia-v2.js",
+                        "oak-v5.5.js",
+                        "oak-v5.4.js",
+                        "oak-v5.3.js",
+                        "oak-v5.2.js",
+                        "oak-v5.1.js",
+                        "oak-v5.js",
+                    ].includes(String(otherFile.getName()).toLowerCase());
+                return (
+                    ((file != null && file.equals(otherFile)) || oakVersion) &&
+                    thread != null &&
+                    thread.isAlive()
+                );
+            });
+        }
+        if (live) return false;
+        if (registry.replace(lock, previous, owner)) {
+            log(
+                "INFO",
+                "Cleared a stale running flag from a stopped instance. Starting a new run.",
+            );
+            return true;
+        }
+    }
+}
+
+/**
+ * Coordinate ownership, resume/reset and the full run. Record terminal failures, attempt
+ * every input/screen/ownership cleanup, then emit one terminal ERROR and optional mention.
+ * Success and explicit reset finish with unpinged INFO; retries never reach this reporter.
+ */
+function run() {
+    log(
+        "INFO",
+        "Starting " +
+            VERSION +
+            ": minimum log level=" +
+            MIN_LOG_LEVEL +
+            ". Shared Gaia V6.3 behavior; route diagnostics use internal axes.",
+    );
+    const lock = "oakGaiaV2Running";
+    log(
+        "INFO",
+        `Farm=${farm.id}; tree=${TREE_TYPE}; goal=${LEAF_GOAL}; world elevator CENTER X=${farm.elevator.x + 0.5}, Z=${farm.elevator.z + 0.5}; bottom feet Y=${firstLevel}; next-floor rise=${levelSpace}.`,
+    );
+    const owner = context.getCtx();
+    if (!claimRunLock(lock, owner)) {
+        const active = GlobalVars.getRaw().get(lock);
+        const sameProfile =
+            active != null &&
+            typeof active.getFile === "function" &&
+            owner.getFile() != null &&
+            owner.getFile().equals(active.getFile()) &&
+            String(GlobalVars.getRaw().get(lock + ".profile")) === RUN_PROFILE;
+        if (!sameProfile) {
+            log(
+                "INFO",
+                "Another tree farm or configuration is active. Stop it in JsMacros before switching farms, goals, tree types or log levels.",
+            );
+        } else if (KeyBind.getPressedKeys().contains(RESET_KEY)) {
+            GlobalVars.putBoolean(CONTROL_STATE + ".reset", true);
+        } else if (GlobalVars.getBoolean(CONTROL_STATE + ".paused")) {
+            GlobalVars.putBoolean(CONTROL_STATE + ".resume", true);
+        } else {
+            log("INFO", "Already running. Hold F9 to pause; F7+F8 resets.");
+        }
+        flushDiscord();
+        return;
+    }
+    GlobalVars.getRaw().put(lock + ".profile", RUN_PROFILE);
+    runStopped = false;
+    stopReported = false;
+    clearControlFlags();
+    startTime = Date.now();
+    let finishReason = "complete";
+    let terminalFailure = null;
+    // Cleanup problems also stop the run, without preventing later cleanup attempts.
+    const recordFailure = (error) => {
+        finishReason = "error";
+        terminalFailure =
+            terminalFailure === null
+                ? error
+                : new Error(String(terminalFailure) + "; cleanup also failed: " + error);
+    };
+    try {
+        observeDamage();
+        start();
+    } catch (error) {
+        if (error === restartRun) {
+            finishReason = "reset";
+            log(
+                "INFO",
+                "Pass reset. Press F8 from any valid row end or tree spot on a valid farm floor to start again.",
+            );
+        } else {
+            recordFailure(error); // Report only after gameplay and cleanup have ended.
+        }
+    } finally {
+        try {
+            releaseInputs();
+        } catch (error) {
+            recordFailure(error);
+        }
+        try {
+            closeOpenScreen();
+        } catch (error) {
+            recordFailure(error);
+        }
+        try {
+            finalRunSummary(finishReason);
+        } catch (_) {
+            /* Summary failure must not prevent cleanup. */
+        }
+        // Attempt every ownership cleanup even if an earlier cleanup API failed.
+        for (const action of [
+            clearControlFlags,
+            () => GlobalVars.getRaw().remove(lock + ".profile", RUN_PROFILE),
+            () => GlobalVars.getRaw().remove(lock, owner),
+        ]) {
+            try {
+                action();
+            } catch (error) {
+                recordFailure(error);
+            }
+        }
+        runStopped = true;
+        if (terminalFailure !== null) reportStoppedRun(terminalFailure);
+        flushDiscord();
+    }
+}
+
+/**
+ * Emit the one terminal ERROR/ping after the run ends and cleanup is attempted.
+ * Completion, reset, recovery, retries and delivery failures never call this.
+ */
+function reportStoppedRun(error) {
+    if (!runStopped || stopReported) return;
+    stopReported = true;
+    log("ERROR", "Run stopped during stage [" + levelShiftStage + "]: " + error + ".", true);
+}
+
+// All declarations, helpers and error classes are initialized before taking ownership.
+run();
