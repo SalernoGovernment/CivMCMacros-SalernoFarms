@@ -1,8 +1,8 @@
 /**
- * TREE FARM V6.7 - shared OneTree engine, derived from Gaia V6.3 / OneTree V6.4.
+ * TREE FARM V6.12 - shared OneTree engine, derived from Gaia V6.3 / OneTree V6.4.
  * Original script: arthirob V1.7 (2024-10-14), adapted for Salerno.
  *
- * Launch Spruce-PotatoBay.js, Oak-Regalo.js or Oak-Gaia.js. Six parameters:
+ * Launch Spruce-PotatoBay.js, Oak-Regalo.js, Oak-Gaia.js or Oak-Zorweth.js. Six parameters:
  * coordinates, primaryGoal, treeType, logLevel, discordUserId, discordWebhookUrl.
  * F8 starts/resumes, held F9 pauses, F7+F8 resets. Bind only the desired launcher.
  *
@@ -26,7 +26,7 @@
 // Reject direct engine execution before player access or input ownership.
 if (typeof event === "undefined" || event == null || typeof event.getString !== "function")
     throw new Error(
-        "Launch Spruce-PotatoBay.js, Oak-Regalo.js or Oak-Gaia.js instead of Tree Farm directly.",
+        "Launch Spruce-PotatoBay.js, Oak-Regalo.js, Oak-Gaia.js or Oak-Zorweth.js instead of Tree Farm directly.",
     );
 
 // World block grid, entry/elevator, supply aim and floor settings from the launcher.
@@ -50,10 +50,17 @@ const DISCORD_WEBHOOK_URL = readDiscordParameter("discordWebhookUrl");
 validateFarm(farm, PRIMARY_GOAL, TREE_TYPE);
 
 // Release label printed in diagnostics.
-const VERSION = "Tree Farm V6.7";
+const VERSION = "Tree Farm V6.12";
 
 // Canonical six-setting signature; other configurations cannot resume/reset this run.
-const RUN_PROFILE = JSON.stringify([farm, PRIMARY_GOAL, TREE_TYPE, MIN_LOG_LEVEL, DISCORD_USER_ID, DISCORD_WEBHOOK_URL]);
+const RUN_PROFILE = JSON.stringify([
+    farm,
+    PRIMARY_GOAL,
+    TREE_TYPE,
+    MIN_LOG_LEVEL,
+    DISCORD_USER_ID,
+    DISCORD_WEBHOOK_URL,
+]);
 
 // DEBUG includes all levels, INFO excludes DEBUG, ERROR is errors only, OFF silences all.
 const LOG_LEVELS = {
@@ -68,34 +75,42 @@ const LOG_LEVELS = {
 
 // --- Coordinate-frame conversion ---
 
-// Spruce uses rotated route axes; the two Oak farms use world X/Z directly.
+// Spruce uses a quarter turn; westward X rows use a half turn. Legacy oak stays unchanged.
 const rotated = farm.rowAxis === "z";
 
+// Reverse both world axes for westward rows, preserving movement and aim.
+const reversed = !rotated && farm.lastRow < farm.firstRow;
+
 // Convert world blocks, including the negative-block center offset.
-const toRouteBlock = (x, z) => (rotated ? [z, -x - 1] : [x, z]);
+const toRouteBlock = (x, z) => (rotated ? [z, -x - 1] : reversed ? [-x - 1, -z - 1] : [x, z]);
 
 // Convert an exact world X/Z point to route X/Z.
-const toRoutePoint = (x, z) => (rotated ? [z, -x] : [x, z]);
+const toRoutePoint = (x, z) => (rotated ? [z, -x] : reversed ? [-x, -z] : [x, z]);
 
 // Convert route X/Z to world X/Z for physical location messages.
-const toWorldPoint = (x, z) => (rotated ? [-z, x] : [x, z]);
+const toWorldPoint = (x, z) => (rotated ? [-z, x] : reversed ? [-x, -z] : [x, z]);
 
 // --- World layout converted into route blocks ---
 
-// Route-block elevator X/Z; center helpers add 0.5.
-const [lodestoneX, lodeStoneZ] = toRouteBlock(farm.elevator.x, farm.elevator.z);
+// Preserve an optional exact elevator point; movement helpers add 0.5.
+const [lodestoneX, lodeStoneZ] = farm.elevatorPoint
+    ? toRoutePoint(farm.elevatorPoint.x, farm.elevatorPoint.z).map((v) => v - 0.5)
+    : toRouteBlock(farm.elevator.x, farm.elevator.z);
 
 // Route-block entry X; it can precede the first harvest row.
 const [xWest] = toRouteBlock(farm.entry.x, farm.entry.z);
 
 // Final mapped row, excluding any outside boundary.
-const xEast = farm.lastRow;
+const xEast = toRouteBlock(
+    farm.rowAxis === "x" ? farm.lastRow : farm.nearLane,
+    farm.rowAxis === "x" ? farm.nearLane : farm.lastRow,
+)[0];
 
 // Route-block near lane; Spruce maps this to its east lane.
-const zNorth = rotated ? -farm.nearLane - 1 : farm.nearLane;
+const zNorth = rotated || reversed ? -farm.nearLane - 1 : farm.nearLane;
 
 // Route-block far lane; Spruce maps this to its west lane.
-const zSouth = rotated ? -farm.farLane - 1 : farm.farLane;
+const zSouth = rotated || reversed ? -farm.farLane - 1 : farm.farLane;
 
 // Lowest valid feet Y.
 const firstLevel = farm.bottomY;
@@ -107,7 +122,10 @@ const farmNumberLevel = farm.floorCount;
 const rowSpace = farm.rowSpacing;
 
 // First mapped row on route X.
-const firstRowX = farm.firstRow;
+const firstRowX = toRouteBlock(
+    farm.rowAxis === "x" ? farm.firstRow : farm.nearLane,
+    farm.rowAxis === "x" ? farm.nearLane : farm.firstRow,
+)[0];
 
 // Spacing between tree positions on route Z.
 const treeSpace = farm.treeSpacing;
@@ -133,7 +151,7 @@ const PAUSE_KEY = "key.keyboard.f9";
 const RESET_KEY = "key.keyboard.f7";
 
 // Version- and farm-specific pause/resume/reset flags.
-const CONTROL_STATE = "oneTreeV6_7." + farm.id + ".control";
+const CONTROL_STATE = "oneTreeV6_12." + farm.id + ".control";
 
 // Reusable list of all inputs owned by this engine.
 const CONTROLLED_KEYS = [
@@ -239,6 +257,10 @@ const FOOD_RANK = new Map(FOOD_PRIORITY.map((id, index) => [id, index]));
 // --- Canopy and planting timing ---
 
 // Initial straight-up leaf attack duration.
+// Spruce can leave one or two upper logs; allow six axe-scaled log durations instead of four.
+const UPPER_LOG_DURATIONS = TREE_TYPE === "spruce" ? 6 : 4;
+
+// Initial straight-up canopy leaf attack duration, unchanged.
 const CANOPY_OVERHEAD_TICKS = 6;
 
 // Yaw change per canopy spin tick.
@@ -280,7 +302,7 @@ const treeCenterTolerance = 0.3;
 const RECENTER_EVERY_SPOTS = 10;
 
 // Stricter precision required on entering a row.
-const ROW_START_CENTER_TOLERANCE = 0.05;
+const ROW_START_CENTER_TOLERANCE = 0.1; // Matches periodic precision; remains inside the 0.30 tree-action guard.
 
 // Precision required for periodic and plant-reset centering.
 const PERIODIC_CENTER_TOLERANCE = 0.1;
@@ -551,9 +573,10 @@ function validateFarm(c, goal, species) {
         "floorSpacing",
     ])
         if (c[key] <= 0) throw new Error("Farm " + key + " must be positive.");
-    const length = c.rowAxis === "z" ? c.nearLane - c.farLane : c.farLane - c.nearLane;
+    const westward = c.rowAxis === "x" && c.lastRow < c.firstRow;
+    const length = c.rowAxis === "z" || westward ? c.nearLane - c.farLane : c.farLane - c.nearLane;
     if (
-        c.lastRow < c.firstRow ||
+        (c.rowAxis === "z" && c.lastRow < c.firstRow) ||
         (c.lastRow - c.firstRow) % c.rowSpacing !== 0 ||
         length < 2 * c.firstTreeOffset ||
         (length - 2 * c.firstTreeOffset) % c.treeSpacing !== 0
@@ -565,7 +588,13 @@ function validateFarm(c, goal, species) {
     if ((c.rowAxis === "x" ? c.entry.z : c.entry.x) !== c.nearLane)
         throw new Error("Farm entry must be on its near lane.");
     const entryRow = c.rowAxis === "x" ? c.entry.x : c.entry.z;
-    if (entryRow > c.firstRow) throw new Error("Farm entry must be at or before its first row.");
+    if (westward ? entryRow < c.firstRow : entryRow > c.firstRow)
+        throw new Error("Farm entry must be at or before its first row in traversal order.");
+    if (c.elevatorPoint && (
+        ![c.elevatorPoint.x, c.elevatorPoint.z].every(Number.isFinite) ||
+        Math.floor(c.elevatorPoint.x) !== c.elevator.x ||
+        Math.floor(c.elevatorPoint.z) !== c.elevator.z
+    )) throw new Error("Farm elevatorPoint must be finite and inside its elevator block.");
     if (!c.supplyAim || ![c.supplyAim.x, c.supplyAim.z, c.supplyAim.yOffset].every(Number.isFinite))
         throw new Error("Farm supplyAim requires finite world x/z and yOffset.");
 }
@@ -575,18 +604,20 @@ function validateFarm(c, goal, species) {
  * players use the same rotation as movement.
  */
 function routePlayer(player) {
-    if (player == null || !rotated) return player;
+    if (player == null || (!rotated && !reversed)) return player;
     return {
-        getX: () => player.getZ(),
-        getZ: () => -player.getX(),
+        getX: () => rotated ? player.getZ() : -player.getX(),
+        getZ: () => rotated ? -player.getX() : -player.getZ(),
         getY: () => player.getY(),
-        getYaw: () => ((player.getYaw() - 90 + 540) % 360) - 180,
+        getYaw: () => ((player.getYaw() - (rotated ? 90 : 180) + 540) % 360) - 180,
         getPitch: () => player.getPitch(),
         getHealth: () => player.getHealth(),
         getAbsorptionHealth: () =>
             typeof player.getAbsorptionHealth === "function" ? player.getAbsorptionHealth() : 0,
         getFoodLevel: () => player.getFoodLevel(),
-        lookAt: (x, y, z) => (z === undefined ? player.lookAt(x + 90, y) : player.lookAt(-z, y, x)),
+        lookAt: (x, y, z) => z === undefined
+            ? player.lookAt(x + (rotated ? 90 : 180), y)
+            : rotated ? player.lookAt(-z, y, x) : player.lookAt(-x, y, -z),
         interact: () => player.interact(),
     };
 }
@@ -1423,38 +1454,53 @@ function snapToCardinal(yaw) {
  */
 function walkToTreeCenter(x, z, tolerance = treeCenterTolerance) {
     const y = Math.floor(p.getY());
-    const maxSteps =
-        12 +
-        Math.ceil(
-            Math.hypot(p.getX() - (x + 0.5), p.getZ() - (z + 0.5)) *
-                (tolerance < treeCenterTolerance ? 24 : 12),
-        );
+    const targetX = x + 0.5,
+        targetZ = z + 0.5;
+    const maxTicks = 600; // Thirty seconds of active correction/settle ticks, excluding pause.
+    let elapsed = 0,
+        noProgress = 0,
+        step = 0;
+    const remaining = () => Math.max(Math.abs(targetX - p.getX()), Math.abs(targetZ - p.getZ()));
+    // Measure actual coasting; never choose the opposite correction from a moving sample.
+    const settle = () => {
+        let stable = 0,
+            lastX = p.getX(),
+            lastZ = p.getZ();
+        for (let tick = 0; tick < 120; tick++) {
+            waitTicks();
+            elapsed++;
+            checkFarmFloor();
+            if (Math.floor(p.getY()) !== y)
+                throw new FatalRunError("Centering left its starting floor at " + location());
+            const dx = p.getX() - lastX,
+                dz = p.getZ() - lastZ;
+            stable = Math.max(Math.abs(dx), Math.abs(dz)) <= 0.002 ? stable + 1 : 0;
+            lastX = p.getX();
+            lastZ = p.getZ();
+            if (elapsed >= maxTicks)
+                throw new FatalRunError(
+                    "Centering time budget exhausted at " +
+                        location() +
+                        "; error=" +
+                        remaining().toFixed(3),
+                );
+            if (tick + 1 >= TREE_SETTLE_TICKS && stable >= 3) return;
+        }
+        throw new FatalRunError("Centering could not settle movement at " + location());
+    };
     releaseInputs();
     try {
-        waitTicks(TREE_SETTLE_TICKS);
+        // Slow down BEFORE the first braking period, rather than on the first tap.
+        setKey("key.sneak", tolerance < treeCenterTolerance);
+        settle();
         if (atBlockCenter(x, z, tolerance)) return;
-        log(
-            "DEBUG",
-            () =>
-                `Recentering to X=${x + 0.5}, Z=${z + 0.5}, tolerance +/-${tolerance} on X/Z, from ${location()}.`,
-        );
-        // Keep looking along the row, including when taking a small step backward.
-        // Turning 180 degrees for each correction caused the visible front/back twitch.
         snapToCardinal(dir * 180);
-        for (let step = 0; !atBlockCenter(x, z, tolerance); step++) {
-            if (levelShiftActive)
-                logLevelShift(
-                    "DEBUG",
-                    `Correction tap ${step}/${maxSteps}: target=${x + 0.5},${z + 0.5}`,
-                    currentY,
-                    currentY + levelSpace,
-                );
+        settle();
+        while (!atBlockCenter(x, z, tolerance)) {
             checkFarmFloor();
-            if (step >= maxSteps || Math.floor(p.getY()) !== y) {
-                throw new Error(`Could not reach tree X=${x}, Z=${z} on Y=${y}`);
-            }
-            const dx = x + 0.5 - p.getX();
-            const dz = z + 0.5 - p.getZ();
+            const dx = targetX - p.getX(),
+                dz = targetZ - p.getZ(),
+                before = remaining();
             const alongRow = 1 - 2 * dir;
             const key =
                 Math.abs(dz) >= Math.abs(dx)
@@ -1464,18 +1510,51 @@ function walkToTreeCenter(x, z, tolerance = treeCenterTolerance) {
                     : dx * alongRow > 0
                       ? "key.left"
                       : "key.right";
-            // Tight periodic centering needs shorter travel per tap to avoid overshooting +/-0.10.
-            setKey("key.sneak", tolerance < treeCenterTolerance);
             setKey(key, true);
             try {
                 waitTicks(TREE_STEP_TICKS);
+                elapsed += TREE_STEP_TICKS;
             } finally {
                 setKey(key, false);
             }
-            waitTicks(TREE_SETTLE_TICKS);
+            settle();
+            const after = remaining();
+            log(
+                "DEBUG",
+                () =>
+                    "Center correction " +
+                    ++step +
+                    ": target route=" +
+                    targetX +
+                    "," +
+                    targetZ +
+                    "; before=" +
+                    before.toFixed(4) +
+                    "; after=" +
+                    after.toFixed(4) +
+                    "; key=" +
+                    key +
+                    "; ticks=" +
+                    elapsed +
+                    "; world=" +
+                    location(),
+            );
+            if (after < before - 0.002) noProgress = 0;
+            else noProgress++;
+            if (noProgress >= 6 && !atBlockCenter(x, z, tolerance))
+                throw new FatalRunError(
+                    "Centering blocked or oscillating after " +
+                        noProgress +
+                        " non-improving taps at " +
+                        location() +
+                        "; target route=" +
+                        targetX +
+                        "," +
+                        targetZ +
+                        "; error=" +
+                        after.toFixed(4),
+                );
         }
-        if (!atBlockCenter(x, z, tolerance))
-            throw new Error(`Periodic centering failed at ${location()}`);
         checkFarmFloor();
     } finally {
         releaseInputs();
@@ -1976,7 +2055,7 @@ function advanceIntoCutTree(z) {
 }
 
 /**
- * Cut upward for the inherited four-log duration with center guards and finally release.
+ * Cut upward for the species-specific axe-scaled duration with center guards and finally release.
  */
 function cutUpperLogs(z) {
     selectAttackTool("axe");
@@ -1984,7 +2063,7 @@ function cutUpperLogs(z) {
     p.lookAt(dir * 180, -90);
     setKey("key.attack", true);
     try {
-        cutFor(4, z);
+        cutFor(UPPER_LOG_DURATIONS, z);
     } finally {
         setKey("key.attack", false);
     }
@@ -3003,6 +3082,8 @@ function claimRunLock(lock, owner) {
                 const oakVersion =
                     otherFile != null &&
                     [
+                        "tree-farm-v6.9.js",
+                        "tree-farm-v6.8.js",
                         "tree-farm-v6.7.js",
                         "tree-farm-v6.6.js",
                         "tree-farm-v6.5.js",
@@ -3062,7 +3143,7 @@ function run() {
     const lock = "oakGaiaV2Running";
     log(
         "INFO",
-        `Farm=${farm.id}; tree=${TREE_TYPE}; goal=${LEAF_GOAL}; world elevator CENTER X=${farm.elevator.x + 0.5}, Z=${farm.elevator.z + 0.5}; bottom feet Y=${firstLevel}; next-floor rise=${levelSpace}.`,
+        `Farm=${farm.id}; tree=${TREE_TYPE}; goal=${LEAF_GOAL}; world elevator CENTER X=${toWorldPoint(lodestoneX + 0.5, lodeStoneZ + 0.5)[0]}, Z=${toWorldPoint(lodestoneX + 0.5, lodeStoneZ + 0.5)[1]}; bottom feet Y=${firstLevel}; next-floor rise=${levelSpace}.`,
     );
     const owner = context.getCtx();
     if (!claimRunLock(lock, owner)) {
