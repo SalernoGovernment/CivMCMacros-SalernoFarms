@@ -1,5 +1,5 @@
 /**
- * TREE FARM V6.12 - shared OneTree engine, derived from Gaia V6.3 / OneTree V6.4.
+ * TREE FARM V6.13 - row-entry restart and same-floor supply recovery.
  * Original script: arthirob V1.7 (2024-10-14), adapted for Salerno.
  *
  * Launch Spruce-PotatoBay.js, Oak-Regalo.js, Oak-Gaia.js or Oak-Zorweth.js. Six parameters:
@@ -15,7 +15,7 @@
  *
  * Route X follows rows and route Z follows tree positions. Spruce rotates this
  * frame; physical location messages still use world coordinates. Tick waits,
- * action ordering, retry budgets and recovery state from V6.4 are retained.
+ * action timing and unfinished cutting/planting state are retained on row replay.
  * Snapshots are fresh per observation; no block/entity/chat reads are added.
  */
 
@@ -50,7 +50,7 @@ const DISCORD_WEBHOOK_URL = readDiscordParameter("discordWebhookUrl");
 validateFarm(farm, PRIMARY_GOAL, TREE_TYPE);
 
 // Release label printed in diagnostics.
-const VERSION = "Tree Farm V6.12";
+const VERSION = "Tree Farm V6.13";
 
 // Canonical six-setting signature; other configurations cannot resume/reset this run.
 const RUN_PROFILE = JSON.stringify([
@@ -151,7 +151,7 @@ const PAUSE_KEY = "key.keyboard.f9";
 const RESET_KEY = "key.keyboard.f7";
 
 // Version- and farm-specific pause/resume/reset flags.
-const CONTROL_STATE = "oneTreeV6_12." + farm.id + ".control";
+const CONTROL_STATE = "oneTreeV6_13." + farm.id + ".control";
 
 // Reusable list of all inputs owned by this engine.
 const CONTROLLED_KEYS = [
@@ -313,7 +313,7 @@ const CUT_TREE_BRAKE_MARGIN = 0.1;
 // Bound on advancing into the freshly cut tree position.
 const CUT_TREE_ADVANCE_MAX_TICKS = 40;
 
-// Current-tree, previous-tree, then row-entry recovery stages.
+// Maximum attempts to physically return to the entry of an interrupted row.
 const TREE_RETRY_LIMIT = 3;
 
 // Retreat distance for bounded shallow obstruction clearing.
@@ -322,8 +322,11 @@ const OBSTRUCTION_RETREAT = 2;
 // Shallow obstruction aim avoiding sustained mining toward the floor.
 const OBSTRUCTION_LOW_PITCH = 18;
 
-// Released-input delay before a recoverable row/trip retry.
+// Existing delay for inventory-trip retries.
 const rowRetryTicks = 40;
+
+// One-second released-input pause at the row entry before restarting traversal.
+const ROW_RESTART_TICKS = 20;
 
 // --- Inventory disposal and refill targets ---
 
@@ -344,6 +347,11 @@ const MIN_DURABILITY = 10;
 
 // Desired usable leaf-tool count after refill.
 const leafToolsNeeded = 6;
+
+// Desired usable axe reserve after each chest visit.
+const AXES_TO_KEEP = 2;
+// Desired total supported-food reserve after each chest visit.
+const FOOD_TO_KEEP = 64;
 
 // Inherited floor sapling target, including two buffer stacks.
 const saplingStack = Math.floor((ROW_COUNT * TREES_PER_ROW) / 64) + 2;
@@ -475,6 +483,12 @@ let inventoryWasFull = false;
 // Saved tree, bridge, phase and failures for a resumable inventory detour.
 let inventoryDropTrip = null;
 
+// Empty-hand leaf clearing is permitted only while retracing to safety/supplies.
+let returningToRowEntry = false;
+
+// Fully traversed rows provide a known route between the two end walkways.
+const clearedSupplyRows = new Set();
+
 // Confirmed placement count.
 var plantedSapling = 0;
 
@@ -502,8 +516,16 @@ let stopReported = false;
 /** Fatal failures bypass recovery; the outer run releases inputs and ownership. */
 class FatalRunError extends Error {}
 
-/** Blocked approaches allow first-stage bounded obstruction clearing. */
+/** Repeated blocked approaches allow bounded obstruction clearing after row replay. */
 class ApproachBlockedError extends Error {}
+
+/** Missing carried supplies unwind to row recovery instead of ending the run. */
+class SupplyNeededError extends Error {
+    constructor(kind, message) {
+        super(message);
+        this.kind = kind;
+    }
+}
 
 // ============================================================================
 // 04. Parameter validation and axis adaptation
@@ -1198,7 +1220,7 @@ function equipFood() {
         bestRank = rank;
         if (rank === 0) break; // Nothing can outrank the first preferred food.
     }
-    if (bestSlot === undefined) throw new FatalRunError("Out of supported food");
+    if (bestSlot === undefined) throw new SupplyNeededError("food", "Out of supported food");
     if (bestSlot !== 38) {
         inv.swapHotbar(bestSlot, 2);
         log("DEBUG", "Selected food " + FOOD_PRIORITY[bestRank] + ".");
@@ -1282,10 +1304,12 @@ function selectAttackTool(kind) {
     let index = leaf ? 3 : 0;
     let slot = candidates[0];
     if (slot === undefined) {
-        if (!leaf) throw new FatalRunError("No axe above 10 durability");
+        if (!leaf) throw new SupplyNeededError("axes", "No axe above 10 durability");
+        if (!returningToRowEntry)
+            throw new SupplyNeededError("leafTools", "Out of usable leaf tools");
         slot = slots.find((candidate) => itemId(inv.getSlot(candidate)) === "minecraft:air");
         if (slot === undefined) {
-            log("DEBUG", "Leaf clearing skipped because there is no usable tool or empty slot.");
+            log("DEBUG", "No empty hand for return-path leaves; walking the cleared corridor without attacking.");
             return false;
         }
         if (slot >= 36 && slot <= 44) index = slot - 36;
@@ -1311,7 +1335,7 @@ function selectAttackTool(kind) {
 function maintainAttackTool() {
     const slot = 36 + inv.getSelectedHotbarSlotIndex();
     const stack = inv.getSlot(slot);
-    if (activeTool !== "axe" && itemId(stack) === "minecraft:air") return;
+    if (returningToRowEntry && activeTool !== "axe" && itemId(stack) === "minecraft:air") return;
     if (usableTool(stack, attackToolIds(activeTool))) return;
     setKey("key.attack", false);
     log(
@@ -1365,12 +1389,12 @@ function checkFarmFloor() {
             { length: farmNumberLevel },
             (_, index) => firstLevel + index * levelSpace,
         );
-        throw new Error(
+        throw new FatalRunError(
             `Y=${currentY} is outside the configured farm floors (${floors.join(", ")}). Player Y=${p.getY()}`,
         );
     }
     if (Math.floor(p.getY()) !== currentY) {
-        throw new Error(`Player left the active farm floor Y=${currentY}. Player Y=${p.getY()}`);
+        throw new FatalRunError(`Player left the active farm floor Y=${currentY}. Player Y=${p.getY()}`);
     }
 }
 
@@ -1478,7 +1502,7 @@ function walkToTreeCenter(x, z, tolerance = treeCenterTolerance) {
             lastX = p.getX();
             lastZ = p.getZ();
             if (elapsed >= maxTicks)
-                throw new FatalRunError(
+                throw new Error(
                     "Centering time budget exhausted at " +
                         location() +
                         "; error=" +
@@ -1486,7 +1510,7 @@ function walkToTreeCenter(x, z, tolerance = treeCenterTolerance) {
                 );
             if (tick + 1 >= TREE_SETTLE_TICKS && stable >= 3) return;
         }
-        throw new FatalRunError("Centering could not settle movement at " + location());
+        throw new Error("Centering could not settle movement at " + location());
     };
     releaseInputs();
     try {
@@ -1542,7 +1566,7 @@ function walkToTreeCenter(x, z, tolerance = treeCenterTolerance) {
             if (after < before - 0.002) noProgress = 0;
             else noProgress++;
             if (noProgress >= 6 && !atBlockCenter(x, z, tolerance))
-                throw new FatalRunError(
+                throw new Error(
                     "Centering blocked or oscillating after " +
                         noProgress +
                         " non-improving taps at " +
@@ -1568,7 +1592,7 @@ function centerRowStart() {
     checkFarmFloor();
     const z = Math.floor(p.getZ());
     if (!isRowX(currentRow) || !(z === zNorth || z === zSouth || isTreeZ(z))) {
-        throw new FatalRunError(
+        throw new Error(
             `Invalid row-start centering position at ${location()}. Start from a mapped row end or tree.`,
         );
     }
@@ -1598,6 +1622,7 @@ function walkTo(x, z, precise = false, clearBridgeLeaves = false, sprint = false
     let ticks = 0;
     let moving = false;
     let clearing = false;
+    let bridgeAttack = false;
     setKey("key.sprint", false);
     try {
         setKey("key.sneak", false);
@@ -1634,10 +1659,7 @@ function walkTo(x, z, precise = false, clearBridgeLeaves = false, sprint = false
                     setKey("key.forward", false);
                     moving = false;
                     inv = Player.openInventory();
-                    if (!selectAttackTool("canopy"))
-                        throw new FatalRunError(
-                            "No leaf-clearing tool or empty hand available for the bridge gap",
-                        );
+                    bridgeAttack = selectAttackTool("canopy");
                     waitTicks(2);
                     ticks += 2;
                     clearing = true;
@@ -1653,7 +1675,7 @@ function walkTo(x, z, precise = false, clearBridgeLeaves = false, sprint = false
                         : rowYaw;
                 const pitch = ticks % 12 >= 6 ? 35 : 0;
                 p.lookAt(yaw, pitch);
-                setKey("key.attack", true);
+                setKey("key.attack", bridgeAttack);
             } else {
                 if (clearing) setKey("key.attack", false);
                 clearing = false;
@@ -1664,7 +1686,7 @@ function walkTo(x, z, precise = false, clearBridgeLeaves = false, sprint = false
                 if (rowYaw !== null) {
                     snapToCardinal(rowYaw);
                     ticks += CARDINAL_SNAP_TICKS;
-                    if (bridgeGap) setKey("key.attack", true);
+                    if (bridgeGap) setKey("key.attack", bridgeAttack);
                 }
                 setKey("key.forward", true);
                 moving = true;
@@ -1698,7 +1720,7 @@ function walkTo(x, z, precise = false, clearBridgeLeaves = false, sprint = false
 }
 
 // ============================================================================
-// 10. Planting, cutting, canopy and staged tree recovery
+// 10. Planting, cutting, canopy and row-entry recovery
 // ============================================================================
 
 /**
@@ -1735,7 +1757,7 @@ function resetUnconfirmedPlant(z) {
             inv.getSlot(slot).getCount() === 0,
     );
     if (emptySlot === undefined) {
-        throw new FatalRunError(
+        throw new Error(
             `Cannot safely reset unconfirmed planting at ${location()}: no empty inventory slot for an empty hand.`,
         );
     }
@@ -1751,7 +1773,7 @@ function resetUnconfirmedPlant(z) {
             inv.getSelectedHotbarSlotIndex() !== temporarySlot ||
             itemId(inv.getSlot(temporaryInventorySlot)) !== "minecraft:air"
         ) {
-            throw new FatalRunError(
+            throw new Error(
                 "Empty hand did not settle; refusing planting recovery attack.",
             );
         }
@@ -1762,7 +1784,7 @@ function resetUnconfirmedPlant(z) {
             Player.openInventory().getSelectedHotbarSlotIndex() !== temporarySlot ||
             itemId(Player.openInventory().getSlot(temporaryInventorySlot)) !== "minecraft:air"
         ) {
-            throw new FatalRunError(
+            throw new Error(
                 "Recovery hand changed while aiming; refusing planting recovery attack.",
             );
         }
@@ -1799,14 +1821,7 @@ function plantSapling(z, required = true, allowRecovery = true) {
         releaseInputs();
         ensureTreeCenter(z);
         inv = Player.openInventory();
-        if (!saplingSwitch()) {
-            if (required) throw new FatalRunError("Out of saplings");
-            log(
-                "DEBUG",
-                `No trunk was cut at ${spot} and no saplings are available. Continuing past this unconfirmed spot.`,
-            );
-            return false;
-        }
+        if (!saplingSwitch()) throw new SupplyNeededError("saplings", "Out of saplings");
         inv.setSelectedHotbarSlotIndex(1);
         waitTicks(3);
         p.lookAt(dir * 180, 90);
@@ -2118,42 +2133,42 @@ function clearCanopy(z) {
     log("DEBUG", () => `Completed overhead leaf spin at X=${currentRow}, Y=${currentY}, Z=${z}.`);
 }
 
-/**
- * Escalate current-tree, verified previous-tree, then row-entry recovery. Return whether the
- * caller must replay traversal; it retains completion and pending-cut state.
- */
-function recoverTreePosition(z, lastValidTreeZ, stage = 1) {
-    releaseInputs();
-    checkFarmFloor();
-    if (stage === 1) {
-        log("INFO", `Recovery 1/3: retry at current tree X=${currentRow}, Z=${z}.`);
-        ensureTreeCenter(z);
-        return false;
-    }
+/** Retrace the interrupted row in its original direction of arrival, with bounded return attempts. */
+function recoverTreePosition() {
     const entryZ = dir === 0 ? zNorth : zSouth;
-    if (stage === 2) {
-        // Only step back to a spot actually completed in this row; never assume the path is clear.
-        const previousZ = z - treeSpace * (1 - 2 * dir);
-        const verifiedPrevious = lastValidTreeZ === previousZ && isTreeZ(previousZ);
-        const fallbackZ = verifiedPrevious ? previousZ : entryZ;
-        log(
-            "INFO",
-            `Recovery 2/3: returning to ${verifiedPrevious ? "previous cleared tree" : "row entry (no previous cleared tree)"} Z=${fallbackZ}, then retrying Z=${z}.`,
-        );
-        walkTo(currentRow, fallbackZ, verifiedPrevious, !verifiedPrevious);
-        if (verifiedPrevious) checkTreeCenter(fallbackZ);
-        return false;
+    returningToRowEntry = true;
+    try {
+        closeOpenScreen();
+        for (let attempt = 1; attempt <= TREE_RETRY_LIMIT; attempt++) {
+            releaseInputs();
+            try {
+                checkFarmFloor();
+                // Inventory disposal can leave us beside the row on its entry bridge.
+                // Align there first; never cut diagonally across the growing rows.
+                if (Math.abs(p.getX() - (currentRow + 0.5)) > 0.8) {
+                    if (Math.abs(p.getZ() - (entryZ + 0.5)) > treeCenterTolerance)
+                        throw new FatalRunError("Cannot retrace an interrupted row from outside its cleared corridor at " + location());
+                    walkTo(currentRow, entryZ);
+                }
+                walkTo(currentRow, entryZ, false, true);
+                if (!atBlockCenter(currentRow, entryZ, treeCenterTolerance))
+                    throw new Error("Row entry was not reached at " + location());
+                inventoryDropTrip = null;
+                log("INFO", `Returned to row entry X=${currentRow}, Z=${entryZ}.`);
+                return;
+            } catch (error) {
+                releaseInputs();
+                if (isRunInterruption(error)) throw error;
+                if (attempt === TREE_RETRY_LIMIT)
+                    throw new FatalRunError("Could not return to the row entry after " + attempt + " attempts: " + error);
+                log("INFO", `Row-entry return attempt ${attempt} failed: ${error}. Retrying return.`);
+                waitTicks(ROW_RESTART_TICKS);
+            }
+        }
+    } finally {
+        returningToRowEntry = false;
+        releaseInputs();
     }
-    log(
-        "INFO",
-        `Recovery 3/3: returning along the cleared row to entry Z=${entryZ}, then restarting this row.`,
-    );
-    walkTo(currentRow, entryZ, false, true);
-    if (!atBlockCenter(currentRow, entryZ, treeCenterTolerance)) {
-        throw new Error(`Could not verify row-entry recovery at X=${currentRow}, Z=${entryZ}.`);
-    }
-    centerRowStart();
-    return true;
 }
 
 /**
@@ -2292,7 +2307,7 @@ function discardInventoryItems() {
     inventoryWasFull = free === 0;
     log("INFO", `Inventory cleanup complete. Free slots=${free}. ${sessionCollectionSummary()}.`);
     if (free < FREE_SLOTS_AFTER_CLEANUP) {
-        throw new FatalRunError(
+        throw new Error(
             `Cleanup left only ${free} free slots. Need ${FREE_SLOTS_AFTER_CLEANUP}; no more permitted saplings to discard.`,
         );
     }
@@ -2320,7 +2335,7 @@ function walkInventoryReturnAxis(axis, target) {
         for (let ticks = 0; (target - read()) * sign > treeCenterTolerance; ticks++) {
             checkFarmFloor();
             if (ticks >= maxTicks || Math.abs(side() - anchor) > treeCenterTolerance) {
-                throw new FatalRunError(
+                throw new Error(
                     `Inventory return ${axis.toUpperCase()} leg blocked or displaced at ${location()}; target=${target}. Inspect the route before restarting.`,
                 );
             }
@@ -2333,7 +2348,7 @@ function walkInventoryReturnAxis(axis, target) {
             Math.abs(target - read()) > treeCenterTolerance ||
             Math.abs(side() - anchor) > treeCenterTolerance
         ) {
-            throw new FatalRunError(
+            throw new Error(
                 `Inventory return did not settle at ${axis.toUpperCase()}=${target}: ${location()}. Inspect the route before restarting.`,
             );
         }
@@ -2388,7 +2403,7 @@ function cleanupInventory(treeZ) {
                 walkInventoryReturnAxis("z", trip.z + 0.5);
                 walkInventoryReturnAxis("x", currentRow + 0.5);
                 if (!atBlockCenter(currentRow, trip.z, treeCenterTolerance)) {
-                    throw new FatalRunError(
+                    throw new Error(
                         `Inventory return is not aligned with row X=${currentRow + 0.5} at ${location()}.`,
                     );
                 }
@@ -2396,7 +2411,7 @@ function cleanupInventory(treeZ) {
             }
             if (trip.phase === "return to tree") {
                 if (Math.abs(p.getX() - (currentRow + 0.5)) > treeCenterTolerance) {
-                    throw new FatalRunError(
+                    throw new Error(
                         `Inventory return left row X=${currentRow + 0.5} at ${location()}.`,
                     );
                 }
@@ -2409,7 +2424,7 @@ function cleanupInventory(treeZ) {
             releaseInputs();
             if (isRunInterruption(error)) throw error;
             if (++inventoryDropTrip.failures >= INVENTORY_TRIP_RETRY_LIMIT) {
-                throw new FatalRunError(
+                throw new Error(
                     `Inventory trip failed ${inventoryDropTrip.failures} times during ${inventoryDropTrip.phase} at ${location()}: ${error}. Inspect the cleared return route before restarting.`,
                 );
             }
@@ -2431,6 +2446,92 @@ function cleanupInventory(treeZ) {
 // 12. Supply-chest transfer and accounting rebasing
 // ============================================================================
 
+/** Count actual carried stock, using mapped player slots even while a chest is open. */
+function readSupplyStock(inventory) {
+    const stock = { saplings: 0, leafTools: 0, axes: 0, food: 0 };
+    for (const slot of carriedSlots(inventory)) {
+        const stack = inventory.getSlot(slot);
+        const id = itemId(stack);
+        if (saplingIds.includes(id)) stock.saplings += stack.getCount();
+        if (usableTool(stack, LEAF_PRIORITY)) stock.leafTools++;
+        if (usableTool(stack, axeIds)) stock.axes++;
+        if (FOOD_RANK.has(id)) stock.food += stack.getCount();
+    }
+    return stock;
+}
+
+/** Detect depletion before the next tree, including food while hunger is still full. */
+function requireCarriedSupplies() {
+    inv = Player.openInventory();
+    const stock = readSupplyStock(inv);
+    for (const kind of ["saplings", "leafTools", "axes", "food"]) {
+        if (stock[kind] <= 0) throw new SupplyNeededError(kind, "Out of " + kind);
+    }
+}
+
+/** Visit the current floor's elevator chest and return to this row's original entry. */
+function resupplyFromRowEntry(reason) {
+    const entryZ = dir === 0 ? zNorth : zSouth;
+    let crossingRow = currentRow;
+    if (entryZ === zSouth) {
+        // The preceding completed row is the proven corridor to the elevator-side lane.
+        crossingRow = null;
+        for (let row = currentRow - rowSpace; row >= firstRowX; row -= rowSpace) {
+            if (clearedSupplyRows.has(`${row},${currentY}`)) {
+                crossingRow = row;
+                break;
+            }
+        }
+        if (crossingRow === null)
+            throw new FatalRunError("At far row entry with no previously harvested crossing to the elevator. Start a fresh pass from the elevator-side row end.");
+    }
+    log("INFO", `Checking the floor Y=${currentY} supply chest for ${reason.kind}; returning afterward to row X=${currentRow}.`);
+    returningToRowEntry = true;
+    try {
+        // Axis-aligned legs follow the entry walkway and an already cleared row.
+        walkTo(crossingRow, entryZ);
+        if (entryZ !== zNorth) walkTo(crossingRow, zNorth, false, true);
+        walkTo(lodestoneX, zNorth);
+        walkTo(lodestoneX, lodeStoneZ);
+        releaseInputs();
+        for (let attempt = 1; attempt <= TREE_RETRY_LIMIT; attempt++) {
+            try {
+                refillSapling();
+                break;
+            } catch (error) {
+                releaseInputs();
+                closeOpenScreen();
+                if (isRunInterruption(error)) throw error;
+                if (attempt === TREE_RETRY_LIMIT)
+                    throw new FatalRunError("Could not check the floor supply chest after " + attempt + " attempts: " + error);
+                log("INFO", `Supply chest attempt ${attempt} failed: ${error}. Retrying at the chest.`);
+                waitTicks(ROW_RESTART_TICKS);
+            }
+        }
+        const stock = readSupplyStock(Player.openInventory());
+        const missing = Object.keys(stock).filter((kind) => stock[kind] <= 0);
+        if (missing.length)
+            throw new FatalRunError("Checked the floor supply chest; still missing " + missing.join(", ") + ". Chest may be empty, inaccessible, or inventory may have no space. Stopped at the elevator; restock before starting again.");
+        inv = Player.openInventory();
+        inventoryWasFull = freeInventorySlots(inv) === 0;
+        eat();
+        walkTo(lodestoneX, zNorth);
+        walkTo(crossingRow, zNorth);
+        if (entryZ !== zNorth) walkTo(crossingRow, entryZ, false, true);
+        walkTo(currentRow, entryZ);
+        checkFarmFloor();
+        if (!atBlockCenter(currentRow, entryZ, treeCenterTolerance))
+            throw new Error("Did not reach the row entry after resupply at " + location());
+    } catch (error) {
+        if (isRunInterruption(error)) throw error;
+        throw new FatalRunError("Supply route could not finish at " + location() + ": " + error);
+    } finally {
+        releaseInputs();
+        closeOpenScreen();
+        returningToRowEntry = false;
+    }
+}
+
 /**
  * Mark refill accounting, transfer supplies and rebase counts even after partial failure.
  */
@@ -2450,24 +2551,17 @@ function refillSapling() {
 }
 
 /**
- * Aim at the explicit world supply point and transfer the inherited stock targets. Keep
- * per-transfer waits and close the screen on every exit.
+ * Aim at the existing floor chest and replenish all four stocks. Credit only observed
+ * inventory increases; rejected/partial quick-moves cannot falsely satisfy a target.
  */
 function refillSupplies() {
-    log("INFO", `Refilling saplings and leaf tools at ${location()}.`);
+    releaseInputs();
+    log("INFO", `Checking saplings, leaf tools, axes and food at ${location()}.`);
     waitTicks(10);
     const [chestX, chestZ] = toRoutePoint(farm.supplyAim.x, farm.supplyAim.z);
     p.lookAt(chestX, p.getY() + farm.supplyAim.yOffset, chestZ);
     waitTicks(lagTick);
-    const slots = Array.from(inv.getSlots("main", "hotbar", "offhand"));
-    const saplingCount = slots.reduce((count, slot) => {
-        const stack = inv.getSlot(slot);
-        return count + (saplingIds.includes(itemId(stack)) ? stack.getCount() : 0);
-    }, 0);
-    let leavesNeeded =
-        leafToolsNeeded -
-        slots.filter((slot) => usableTool(inv.getSlot(slot), LEAF_PRIORITY)).length;
-    let stacksNeeded = Math.floor(saplingStack - saplingCount / 64);
+    const targets = { saplings: saplingStack * 64, leafTools: leafToolsNeeded, axes: AXES_TO_KEEP, food: FOOD_TO_KEEP };
     let chest;
     try {
         p.interact();
@@ -2477,22 +2571,35 @@ function refillSupplies() {
         if (!size) throw new Error("Supply chest did not open at the lodestone.");
         for (let slot = 0; slot < size; slot++) {
             chest = Player.openInventory();
+            if (String(chest.getType()) !== (size === 27 ? "3 Row Chest" : "6 Row Chest"))
+                throw new Error("Supply chest closed before transfer finished.");
             const stack = chest.getSlot(slot);
-            if (stacksNeeded > 0 && saplingIds.includes(itemId(stack))) {
-                chest.quick(slot);
-                stacksNeeded--;
+            const id = itemId(stack);
+            const kind = saplingIds.includes(id) ? "saplings"
+                : usableTool(stack, LEAF_PRIORITY) ? "leafTools"
+                : usableTool(stack, axeIds) ? "axes"
+                : FOOD_RANK.has(id) ? "food" : null;
+            if (kind === null || stack.getCount() <= 0) continue;
+            const before = readSupplyStock(chest)[kind];
+            if (before >= targets[kind]) continue;
+            chest.quick(slot);
+            let increased = false;
+            for (let tick = 0; tick < 10; tick++) {
                 waitTicks();
+                chest = Player.openInventory();
+                if (String(chest.getType()) !== (size === 27 ? "3 Row Chest" : "6 Row Chest"))
+                    throw new Error("Supply chest closed while confirming a withdrawal.");
+                if (readSupplyStock(chest)[kind] > before) {
+                    increased = true;
+                    break;
+                }
             }
-            if (leavesNeeded > 0 && usableTool(stack, LEAF_PRIORITY)) {
-                chest.quick(slot);
-                leavesNeeded--;
-                waitTicks();
-            }
+            if (!increased) log("INFO", `No confirmed ${kind} withdrawal from chest slot ${slot}; checking remaining stock.`);
         }
+        const stock = readSupplyStock(Player.openInventory());
         log(
-            "DEBUG",
-            () =>
-                `Refill finished with ${Math.max(0, stacksNeeded)} sapling stacks and ${Math.max(0, leavesNeeded)} leaf tools still requested.`,
+            "INFO",
+            `Chest check finished: saplings=${stock.saplings}, leaf tools=${stock.leafTools}, axes=${stock.axes}, food=${stock.food}.`,
         );
     } finally {
         closeOpenScreen();
@@ -2518,10 +2625,10 @@ function lineFinished() {
 }
 
 /**
- * Process/replay a row with pending upper cuts, mandatory planting and per-tree escalation.
- * Preserve failure/completion state and avoid duplicate recovered work.
+ * Process/replay a row; the caller retains pending cuts and mandatory planting across restarts.
+ * Completed positions are traversed without cutting/replanting/counting twice.
  */
-function farmLine(pendingUpperCuts) {
+function farmLine(pendingUpperCuts, replantRequired = new Set(), blockedApproaches = new Set()) {
     checkFarmFloor();
     currentZ = Math.floor(p.getZ());
     if (currentZ == zNorth || currentZ == zSouth) {
@@ -2530,24 +2637,32 @@ function farmLine(pendingUpperCuts) {
     } else {
         nextLog = currentZ;
     }
-    let lastValidTreeZ = null;
-    const treeFailures = new Map(); // Preserve escalation when replaying a row from its entry.
-    const replantRequired = new Set();
     while (true) {
         if (!isRowX(currentRow) || !isTreeZ(nextLog)) {
-            throw new Error(`Tree is outside the farm grid at X=${currentRow}, Z=${nextLog}`);
+            throw new FatalRunError(`Tree is outside the farm grid at X=${currentRow}, Z=${nextLog}`);
         }
         try {
+            requireCarriedSupplies();
             if (completedTreeSpotKeys.has(`${currentRow},${currentY},${nextLog}`)) {
                 // Retrace completed spots after a row restart without cutting/replanting/counting twice.
                 walkTo(currentRow, nextLog, true);
                 checkTreeCenter(nextLog);
-                lastValidTreeZ = nextLog;
                 if (lineFinished()) break;
                 nextLog += treeSpace * (1 - 2 * dir);
                 continue;
             }
-            const grown = reachLog(nextLog);
+            let grown;
+            try {
+                grown = reachLog(nextLog);
+            } catch (error) {
+                // First return to the row entry. If the replay hits the same early obstruction,
+                // retain the existing bounded shallow clearing rather than retry forever.
+                if (!(error instanceof ApproachBlockedError) || !blockedApproaches.has(nextLog))
+                    throw error;
+                clearApproachObstruction(nextLog);
+                grown = reachLog(nextLog);
+                blockedApproaches.delete(nextLog);
+            }
             if (grown || pendingUpperCuts.has(nextLog)) replantRequired.add(nextLog);
             log(
                 "DEBUG",
@@ -2575,45 +2690,9 @@ function farmLine(pendingUpperCuts) {
             cleanupInventory(nextLog);
             checkTreeCenter(nextLog);
             completeTreeSpot(nextLog);
-            lastValidTreeZ = nextLog;
-            treeFailures.delete(nextLog);
         } catch (error) {
             releaseInputs();
-            if (isRunInterruption(error)) throw error;
-            const failures = (treeFailures.get(nextLog) || 0) + 1;
-            treeFailures.set(nextLog, failures);
-            if (failures > TREE_RETRY_LIMIT) {
-                throw new FatalRunError(
-                    `Tree X=${currentRow}, Z=${nextLog} still failed after current-block, previous-tree and row-start recovery at ${location()}: ${error}. Inspect the row before restarting.`,
-                );
-            }
-            log(
-                "INFO",
-                `Tree Z=${nextLog} interrupted at ${location()}: ${error}. Recovery stage ${failures}/${TREE_RETRY_LIMIT}.`,
-            );
-            try {
-                if (error instanceof ApproachBlockedError && failures === 1) {
-                    clearApproachObstruction(nextLog);
-                }
-                if (recoverTreePosition(nextLog, lastValidTreeZ, failures)) {
-                    nextLog = dir === 0 ? zNorth + firstTreeDist : zSouth - firstTreeDist;
-                    lastValidTreeZ = null;
-                    // Keep pending upper cuts, mandatory replanting and failure counts for this row.
-                }
-            } catch (recoveryError) {
-                releaseInputs();
-                if (isRunInterruption(recoveryError)) throw recoveryError;
-                if (failures === TREE_RETRY_LIMIT) {
-                    throw new FatalRunError(
-                        `Row-start recovery failed at ${location()}: ${recoveryError}. Inspect the cleared return path.`,
-                    );
-                }
-                log(
-                    "INFO",
-                    `Recovery stage ${failures} could not finish: ${recoveryError}. The next failed attempt escalates recovery.`,
-                );
-            }
-            continue;
+            throw error; // farmLevel always returns to the original row entry before replay.
         }
         if (lineFinished()) {
             break;
@@ -2623,17 +2702,19 @@ function farmLine(pendingUpperCuts) {
 }
 
 /**
- * Traverse serpentine rows with the existing entry/harvest/exit retries. Return along the last
- * cleared row to the elevator walkway.
+ * Restart interrupted rows from their original entry after a one-second pause. Keep completed
+ * work, unfinished upper cuts and mandatory planting; continue the remaining rows/floors.
  */
 function farmLevel(startX) {
     for (currentRow = startX; currentRow <= xEast; currentRow += rowSpace) {
         const rowStartZ = dir === 0 ? zNorth : zSouth;
         const pendingUpperCuts = new Set();
+        const replantRequired = new Set();
+        const blockedApproaches = new Set();
         let returnToStart = currentRow !== startX;
         let harvested = false;
         let rowCentered = false;
-        let rowCenterFailures = 0;
+        let beganAtEntry = returnToStart || Math.floor(p.getZ()) === rowStartZ;
         while (true) {
             try {
                 workingRow = true;
@@ -2643,25 +2724,15 @@ function farmLevel(startX) {
                     returnToStart = false;
                 }
                 if (!rowCentered) {
-                    try {
-                        centerRowStart();
-                        rowCentered = true;
-                    } catch (error) {
-                        if (isRunInterruption(error)) throw error;
-                        if (++rowCenterFailures >= TREE_RETRY_LIMIT) {
-                            throw new FatalRunError(
-                                `Row-start centering failed ${rowCenterFailures} times at ${location()}: ${error}`,
-                            );
-                        }
-                        throw error;
-                    }
+                    centerRowStart();
+                    rowCentered = true;
                 }
                 log(
                     "INFO",
                     `Working row X=${currentRow}, Y=${currentY}, heading ${dir === 0 ? "south" : "north"}.`,
                 );
                 if (!harvested) {
-                    farmLine(pendingUpperCuts);
+                    farmLine(pendingUpperCuts, replantRequired, blockedApproaches);
                     harvested = true;
                 }
                 if (currentRow === xEast) {
@@ -2684,19 +2755,40 @@ function farmLevel(startX) {
                     "INFO",
                     `Completed row X=${currentRow}, Y=${currentY}. ${rowStatisticsSummary()}.`,
                 );
+                if (beganAtEntry) clearedSupplyRows.add(`${currentRow},${currentY}`);
                 break;
             } catch (error) {
                 releaseInputs();
                 if (isRunInterruption(error)) throw error;
                 log(
                     "INFO",
-                    `Row X=${currentRow} interrupted at ${location()}: ${error}. Retrying the current step.`,
+                    `Row X=${currentRow} interrupted at ${location()}: ${error}. Returning to its original entry and restarting this row.`,
                 );
+                levelShiftActive = false;
+                if (error instanceof ApproachBlockedError) blockedApproaches.add(nextLog);
+                recoverTreePosition();
+                if (error instanceof SupplyNeededError) resupplyFromRowEntry(error);
+                // A replay must begin at the entry, even if the error was during row exit/eating.
+                harvested = false;
+                rowCentered = false;
+                returnToStart = false;
+                beganAtEntry = true;
+                // A mid-row start becomes a complete-row replay; include the added spots in ETA.
+                const completedEarlier = Array.from(completedTreeSpotKeys).filter((key) => {
+                    const [x, y] = key.split(",").map(Number);
+                    return y === currentY && x < currentRow;
+                }).length;
+                plannedLevelSpots.set(currentY, Math.max(
+                    plannedLevelSpots.get(currentY) || 0,
+                    completedEarlier + (Math.round((xEast - currentRow) / rowSpace) + 1) * TREES_PER_ROW,
+                ));
+                releaseInputs();
+                log("INFO", "Pausing one second at the row entry before restart.");
+                waitTicks(ROW_RESTART_TICKS);
             } finally {
                 workingRow = false;
                 levelShiftActive = false;
             }
-            waitTicks(rowRetryTicks);
         }
         dir = (dir + 1) % 2;
     }
@@ -3002,9 +3094,9 @@ function start() {
     refillingSaplings = false;
     inventoryWasFull = initialInventory.freeSlots === 0;
     inventoryDropTrip = null;
-    if (!saplingSwitch()) throw new FatalRunError("No supported saplings found");
-    selectAttackTool("axe");
-    equipFood();
+    clearedSupplyRows.clear();
+    returningToRowEntry = false;
+    // Supply checks belong inside the row boundary, so even an empty startup kit can resupply.
     log("INFO", `Run started at ${location()}. Leaf goal: ${LEAF_GOAL}.`);
     if (atEntry) walkTo(firstRowX, zNorth);
     farmMain();
