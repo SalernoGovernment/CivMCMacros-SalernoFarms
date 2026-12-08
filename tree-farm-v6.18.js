@@ -1,5 +1,5 @@
 /**
- * TREE FARM V6.16 - floor-chest index, nearest-stock routing and exhaustion logout.
+ * TREE FARM V6.18 - row-end log dumping and secondary elevator click controls.
  * Original script: arthirob V1.7 (2024-10-14), adapted for Salerno.
  *
  * Launch Spruce-PotatoBay.js, Oak-Regalo.js, Oak-Gaia.js or Oak-Zorweth.js. Six parameters:
@@ -50,7 +50,7 @@ const DISCORD_WEBHOOK_URL = readDiscordParameter("discordWebhookUrl");
 validateFarm(farm, PRIMARY_GOAL, TREE_TYPE);
 
 // Release label printed in diagnostics.
-const VERSION = "Tree Farm V6.16";
+const VERSION = "Tree Farm V6.18";
 
 // Canonical six-setting signature; other configurations cannot resume/reset this run.
 const RUN_PROFILE = JSON.stringify([
@@ -151,7 +151,7 @@ const PAUSE_KEY = "key.keyboard.f9";
 const RESET_KEY = "key.keyboard.f7";
 
 // Version- and farm-specific pause/resume/reset flags.
-const CONTROL_STATE = "oneTreeV6_16." + farm.id + ".control";
+const CONTROL_STATE = "oneTreeV6_18." + farm.id + ".control";
 
 // Reusable list of all inputs owned by this engine.
 const CONTROLLED_KEYS = [
@@ -378,6 +378,12 @@ const ELEVATOR_WAIT_TICKS = 60;
 
 // Initial jump attempt plus five retries.
 const ELEVATOR_MAX_ATTEMPTS = 6;
+
+// Try the existing jump/Shift controls twice before using the owner's click fallback.
+const ELEVATOR_PRIMARY_ATTEMPTS = 2;
+
+// A click fallback is a single tick, released immediately on any height change.
+const ELEVATOR_CLICK_HOLD_TICKS = 1;
 
 // Initial Space pulse length.
 const ELEVATOR_JUMP_HOLD_TICKS = 1;
@@ -980,7 +986,7 @@ function pauseRun() {
         if (!opened) throw new Error("Could not reopen the supply chest after resuming.");
     }
     for (const key of savedKeys) {
-        if (elevatorTargetY !== null && (key === "key.jump" || key === "key.sneak" || key === "key.use")) continue;
+        if (elevatorTargetY !== null && ["key.jump", "key.sneak", "key.use", "key.attack"].includes(key)) continue;
         setKey(key, true);
     }
     GlobalVars.putBoolean(CONTROL_STATE + ".paused", false);
@@ -1225,10 +1231,27 @@ function rowStatisticsSummary() {
 // ============================================================================
 
 /**
+ * Stop inputs, close any menus and wait for the player slot map before meal decisions/swaps.
+ * A container wrapper kept across a close can still expose that container's slot numbers.
+ */
+function prepareMealInventory() {
+    releaseInputs();
+    for (let tick = 0; tick < 20; tick++) {
+        closeOpenScreen();
+        waitTicks();
+        inv = Player.openInventory();
+        if (Hud.getOpenScreen() == null && Array.from(inv.getSlots("hotbar"))[2] === 38)
+            return;
+    }
+    throw new Error("Could not close the menu for eating. No food use was sent.");
+}
+
+/**
  * Choose the same highest-priority carried food in one slot scan. Strict rank improvement
  * preserves first-slot ties and hotbar slot 3 placement.
  */
 function equipFood() {
+    inv = Player.openInventory();
     const slots = Array.from(inv.getSlots("hotbar", "main", "offhand"));
     let bestSlot;
     let bestRank = Infinity;
@@ -1246,34 +1269,67 @@ function equipFood() {
         inv.swapHotbar(bestSlot, 2);
         log("DEBUG", "Selected food " + FOOD_PRIORITY[bestRank] + ".");
     }
+    return FOOD_PRIORITY[bestRank];
 }
 
 /**
- * Eat below the inherited hunger threshold with unchanged serving/use limits and guaranteed use
- * release.
+ * Close menus before checking hunger, confirm selected hotbar food and crouch while using it
+ * so a chest under the unchanged crosshair does not reopen. Refresh inventory every tick.
  */
 function eat() {
-    for (let servings = 0; p.getFoodLevel() < 16; servings++) {
-        if (servings >= 16) throw new Error("Food failed to restore hunger");
-        equipFood();
-        inv.setSelectedHotbarSlotIndex(2);
-        waitTicks(2);
-        const food = itemId(inv.getSlot(38));
-        const before = inv.getSlot(38).getCount();
-        log("DEBUG", () => `Eating ${food}, hunger ${p.getFoodLevel()}.`);
-        setKey("key.use", true);
-        try {
-            for (
-                let ticks = 0;
-                itemId(inv.getSlot(38)) === food && inv.getSlot(38).getCount() >= before;
-                ticks++
-            ) {
+    try {
+        prepareMealInventory();
+        for (let servings = 0; p.getFoodLevel() < 16; servings++) {
+            if (servings >= 16) throw new Error("Food failed to restore hunger");
+            const food = equipFood();
+            inv.setSelectedHotbarSlotIndex(2);
+            let ready = false;
+            for (let tick = 0; tick < 10; tick++) {
+                waitTicks();
+                inv = Player.openInventory();
+                if (Hud.getOpenScreen() != null || Array.from(inv.getSlots("hotbar"))[2] !== 38) {
+                    prepareMealInventory();
+                    inv.setSelectedHotbarSlotIndex(2);
+                    continue;
+                }
+                if (inv.getSelectedHotbarSlotIndex() === 2 &&
+                    itemId(inv.getSlot(38)) === food && inv.getSlot(38).getCount() > 0) {
+                    ready = true;
+                    break;
+                }
+                inv.setSelectedHotbarSlotIndex(2);
+            }
+            if (!ready) throw new Error("Food did not reach selected hotbar slot 3. No food use was sent.");
+            const before = inv.getSlot(38).getCount();
+            log("DEBUG", () => `Eating ${food}, hunger ${p.getFoodLevel()}.`);
+            // Let crouch reach the client/server before the first right-click at the chest.
+            setKey("key.sneak", true);
+            waitTicks(2);
+            for (let ticks = 0; ; ticks++) {
                 if (ticks >= 65) throw new Error("Could not finish eating. Check the food slot.");
+                inv = Player.openInventory();
+                if (Hud.getOpenScreen() != null || Array.from(inv.getSlots("hotbar"))[2] !== 38) {
+                    prepareMealInventory();
+                    setKey("key.sneak", true);
+                    waitTicks(2);
+                    continue;
+                }
+                if (itemId(inv.getSlot(38)) !== food || inv.getSlot(38).getCount() < before) break;
+                if (inv.getSelectedHotbarSlotIndex() !== 2) {
+                    setKey("key.use", false);
+                    inv.setSelectedHotbarSlotIndex(2);
+                    waitTicks();
+                    continue;
+                }
+                setKey("key.use", true);
                 waitTicks();
             }
-        } finally {
             setKey("key.use", false);
+            setKey("key.sneak", false);
         }
+    } finally {
+        setKey("key.use", false);
+        setKey("key.sneak", false);
     }
 }
 
@@ -2500,6 +2556,62 @@ function walkInventoryReturnAxis(axis, target) {
     }
 }
 
+/** Dump farm logs from the completed row's exit bridge, then rejoin that row end. */
+function dumpRowLogs() {
+    if (countCarriedLogs(Player.openInventory()) === 0) return;
+    const exitZ = dir === 0 ? zSouth : zNorth;
+    checkFarmFloor();
+    if (inventoryDropTrip !== null || !atBlockCenter(currentRow, exitZ, treeCenterTolerance))
+        throw new Error("Row-end log dump requires the completed row's exit center and no pending inventory trip.");
+    inventoryDropTrip = {
+        x: currentRow + (currentRow === firstRowX ? rowSpace / 2 : -rowSpace / 2),
+        z: exitZ,
+        dropYaw: dir === 0 ? 180 : 0,
+        phase: "row-end logs",
+    };
+    let interrupted = false;
+    try {
+        releaseInputs();
+        walkTo(inventoryDropTrip.x, exitZ, true, false, true);
+        checkInventoryDropSpot();
+        log("INFO", `Dumping logs after row X=${currentRow}, Y=${currentY} from its exit-side bridge.`);
+        // Confirm all matching stacks are gone; delayed/partial drops get bounded retries.
+        for (let attempt = 1; attempt <= INVENTORY_TRIP_RETRY_LIMIT; attempt++) {
+            for (const slot of carriedSlots(Player.openInventory())) {
+                if (isLog(itemId(Player.openInventory().getSlot(slot)))) dropInventoryItem(slot, true);
+            }
+            if (countCarriedLogs(Player.openInventory()) === 0) {
+                inventoryWasFull = freeInventorySlots(Player.openInventory()) === 0;
+                log("INFO", `Row-end log dump confirmed. ${sessionCollectionSummary()}.`);
+                return;
+            }
+        }
+        throw new Error("Row-end log dump still has farm logs after three passes.");
+    } catch (error) {
+        interrupted = isRunInterruption(error);
+        throw error;
+    } finally {
+        releaseInputs();
+        try {
+            // Recover ordinary drop failures from the row end, not between growing rows.
+            // Reset/fatal interruptions must never send new movement from this cleanup.
+            if (!interrupted) {
+                try {
+                    walkTo(currentRow, exitZ, true, false, true);
+                    if (!atBlockCenter(currentRow, exitZ, treeCenterTolerance))
+                        throw new Error("Row-end return did not reach its row center.");
+                } catch (error) {
+                    if (isRunInterruption(error)) throw error;
+                    throw new FatalRunError("Could not return from the row-end log bridge: " + error);
+                }
+            }
+        } finally {
+            inventoryDropTrip = null;
+            releaseInputs();
+        }
+    }
+}
+
 /**
  * Run/retry saved entry-bridge discard and cleared-route return phases. Retain the saved
  * tree/phase across interruptions; never choose the nearest uncleared exit.
@@ -3184,6 +3296,7 @@ function farmLevel(startX) {
                     );
                 }
                 walkTo(currentRow, dir === 0 ? zSouth : zNorth, false, true);
+                dumpRowLogs();
                 eat();
                 // Return along the last harvested row before taking the north walkway to the lodestone.
                 if (currentRow === xEast && dir === 0) {
@@ -3302,28 +3415,30 @@ function elevatorJump(down) {
 }
 
 /**
- * Use bounded Space-up/Shift-down pulses with unchanged settle/hold/response timing. Release on any Y change,
- * require the expected floor and stop at unsafe height/lateral movement.
+ * Try Space-up/Shift-down twice, then up-look/attack or down-look/use clicks.
+ * Keep bounded settling, release on any Y change and confirm the expected adjacent floor.
  */
 function takeElevator(targetY) {
     const sourceY = currentY;
     if (!isFarmFloor(targetY) || (targetY !== sourceY && Math.abs(targetY - sourceY) !== levelSpace))
         throw new FatalRunError("Elevator target must be this floor or the adjacent configured floor.");
     const descending = targetY < sourceY;
-    const controlName = descending ? "Shift" : "Space";
-    const controlKey = descending ? "key.sneak" : "key.jump";
+    let controlName = descending ? "Shift" : "Space";
+    let controlKey = descending ? "key.sneak" : "key.jump";
     const pulse = (down) => {
-        if (!descending) return elevatorJump(down);
+        if (controlKey === "key.jump") return elevatorJump(down);
         KeyBind.keyBind(controlKey, down);
         if (down) heldKeys.add(controlKey);
         else heldKeys.delete(controlKey);
     };
     let attempt = 0,
         held = 0;
+    let primaryPulses = 0, fallbackAim = null;
     const trace = (level, message) => logLevelShift(level, message, sourceY, targetY);
     const readY = () => elevatorPlayer().getY();
     const arrived = () => {
         if (Math.abs(readY() - targetY) > ELEVATOR_Y_TOLERANCE) return false;
+        if (!centered()) throw new FatalRunError("Left elevator X/Z at arrival; refusing further pulses.");
         pulse(false);
         currentY = targetY;
         trace(
@@ -3343,11 +3458,14 @@ function takeElevator(targetY) {
     try {
         releaseInputs();
         for (attempt = 1; attempt <= ELEVATOR_MAX_ATTEMPTS; attempt++) {
+            const fallback = primaryPulses >= ELEVATOR_PRIMARY_ATTEMPTS;
+            controlKey = fallback ? (descending ? "key.use" : "key.attack") : (descending ? "key.sneak" : "key.jump");
+            controlName = fallback ? (descending ? "look down/right click" : "look up/left click") : (descending ? "Shift" : "Space");
             held = 0;
             levelShiftStage = `elevator attempt ${attempt}/${ELEVATOR_MAX_ATTEMPTS}: prepare`;
             trace(
                 "INFO",
-                `BEGIN attempt: direct ${controlName}/Y test logic; initial try plus five retries`,
+                `BEGIN attempt: ${controlName}; primary pulses sent=${primaryPulses}/${ELEVATOR_PRIMARY_ATTEMPTS}`,
             );
             try {
                 if (arrived()) return;
@@ -3357,7 +3475,12 @@ function takeElevator(targetY) {
                     );
                 if (!centered()) throw new Error("Elevator center check failed before jump.");
                 pulse(false);
-                // Preserve the approach camera angle, just as the working test does.
+                if (fallback) {
+                    const player = elevatorPlayer();
+                    if (fallbackAim === null) fallbackAim = [player.getYaw(), player.getPitch()];
+                    player.lookAt(fallbackAim[0], descending ? 90 : -90);
+                }
+                // Primary controls preserve the approach view; fallback settles its vertical aim.
                 const jumpAt = Date.now() + ELEVATOR_SETTLE_MS;
                 let settle = 0;
                 while (Date.now() < jumpAt) {
@@ -3369,7 +3492,12 @@ function takeElevator(targetY) {
                 if (Math.abs(readY() - sourceY) > ELEVATOR_Y_TOLERANCE)
                     throw new FatalRunError(`Unexpected Y=${readY()} before ${controlName} DOWN.`);
                 const baselineY = readY();
-                const holdTicks =
+                if (fallback) {
+                    const pitch = elevatorPlayer().getPitch();
+                    if (!Number.isFinite(pitch) || Math.abs(pitch - (descending ? 90 : -90)) > 1)
+                        throw new Error("Elevator click aim is not vertical; no click sent.");
+                }
+                const holdTicks = fallback ? ELEVATOR_CLICK_HOLD_TICKS :
                     ELEVATOR_JUMP_HOLD_TICKS + (attempt - 1) * ELEVATOR_JUMP_HOLD_INCREMENT_TICKS;
                 let changed = false;
                 const changedY = (stage) => {
@@ -3388,6 +3516,7 @@ function takeElevator(targetY) {
                     `TRY ${attempt}/6: ${controlName} DOWN for up to ${holdTicks} ticks; baselineY=${baselineY.toFixed(6)}`,
                 );
                 pulse(true);
+                if (!fallback) primaryPulses++;
                 try {
                     for (let tick = 0; tick < holdTicks; tick++) {
                         elevatorTick();
@@ -3429,15 +3558,19 @@ function takeElevator(targetY) {
                 if (isRunInterruption(error)) throw error;
                 if (attempt === ELEVATOR_MAX_ATTEMPTS)
                     throw new FatalRunError(
-                        `Elevator failed after initial jump and five retries: ${error}`,
+                        `Elevator failed after six attempts, including click fallback after two primary pulses: ${error}`,
                     );
-                trace("INFO", `RETRY ${attempt}/5 queued; next hold=${attempt + 1} ticks`);
+                trace("INFO", `RETRY ${attempt}/5 queued; ${primaryPulses >= ELEVATOR_PRIMARY_ATTEMPTS ? "using click fallback" : "trying primary control again"}`);
             }
         }
     } finally {
         try {
             pulse(false);
             releaseInputs();
+            if (fallbackAim !== null) {
+                const player = routePlayer(Player.getPlayer());
+                if (player !== null && player.getHealth() > 0) player.lookAt(fallbackAim[0], fallbackAim[1]);
+            }
         } finally {
             elevatorTargetY = null;
             trace("DEBUG", "Elevator cleanup complete");
