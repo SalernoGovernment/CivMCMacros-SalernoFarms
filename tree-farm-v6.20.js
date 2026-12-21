@@ -1,5 +1,5 @@
 /**
- * TREE FARM V6.18 - row-end log dumping and secondary elevator click controls.
+ * TREE FARM V6.20 - depletion-only resupply, safe meals and enforced farm boundaries.
  * Original script: arthirob V1.7 (2024-10-14), adapted for Salerno.
  *
  * Launch Spruce-PotatoBay.js, Oak-Regalo.js, Oak-Gaia.js or Oak-Zorweth.js. Six parameters:
@@ -50,7 +50,7 @@ const DISCORD_WEBHOOK_URL = readDiscordParameter("discordWebhookUrl");
 validateFarm(farm, PRIMARY_GOAL, TREE_TYPE);
 
 // Release label printed in diagnostics.
-const VERSION = "Tree Farm V6.18";
+const VERSION = "Tree Farm V6.20";
 
 // Canonical six-setting signature; other configurations cannot resume/reset this run.
 const RUN_PROFILE = JSON.stringify([
@@ -142,6 +142,13 @@ const ROW_COUNT = Math.round((xEast - firstRowX) / rowSpace) + 1;
 // Number of positions in each mapped row.
 const TREES_PER_ROW = Math.round((zSouth - zNorth - 2 * firstTreeDist) / treeSpace) + 1;
 
+// Harvest floors plus the narrow existing entry/elevator walkway, in route coordinates.
+const FARM_REGIONS = [
+    [firstRowX, xEast + 1, zNorth, zSouth + 1],
+    [Math.min(xWest, Math.floor(lodestoneX + 0.5)), firstRowX + 1,
+        Math.min(zNorth, Math.floor(lodeStoneZ + 0.5)), Math.max(zNorth, Math.floor(lodeStoneZ + 0.5)) + 1],
+];
+
 // --- Controls and retained interaction timing ---
 
 // Hold F9 to pause at the next ordinary/elevator tick.
@@ -151,7 +158,7 @@ const PAUSE_KEY = "key.keyboard.f9";
 const RESET_KEY = "key.keyboard.f7";
 
 // Version- and farm-specific pause/resume/reset flags.
-const CONTROL_STATE = "oneTreeV6_18." + farm.id + ".control";
+const CONTROL_STATE = "oneTreeV6_20." + farm.id + ".control";
 
 // Reusable list of all inputs owned by this engine.
 const CONTROLLED_KEYS = [
@@ -808,6 +815,14 @@ function flushDiscord() {
  * Maintain ordinary held-key ownership and avoid duplicate key requests.
  */
 function setKey(key, down) {
+    if (down && ["key.forward", "key.back", "key.left", "key.right", "key.sprint", "key.jump", "key.sneak"].includes(key)) {
+        checkFarmPosition();
+        // Shift used for a meal/precision correction must never activate an elevator.
+        if (key === "key.sneak" && elevatorTargetY === null && onElevatorFootprint()) {
+            if (heldKeys.has(key)) { heldKeys.delete(key); KeyBind.keyBind(key, false); }
+            return;
+        }
+    }
     if (down === heldKeys.has(key)) return;
     if (down) heldKeys.add(key);
     else heldKeys.delete(key);
@@ -880,6 +895,7 @@ function observeDamage() {
     previousHealth = health;
     previousAbsorption = absorption;
     if (health <= 0) throw new FatalRunError("Player died");
+    checkFarmPosition(player);
     const feetY = Math.floor(player.getY());
     if (!isFarmFloor(feetY)) {
         // A normal jump reaches non-floor heights. Keep the requested jump held only
@@ -1279,6 +1295,10 @@ function equipFood() {
 function eat() {
     try {
         prepareMealInventory();
+        if (p.getFoodLevel() < 16 && onElevatorFootprint()) {
+            log("INFO", "Deferring eating until the farm row: no Shift or food use on the elevator.");
+            return;
+        }
         for (let servings = 0; p.getFoodLevel() < 16; servings++) {
             if (servings >= 16) throw new Error("Food failed to restore hunger");
             const food = equipFood();
@@ -1457,10 +1477,62 @@ function isFarmFloor(y) {
     return offset >= 0 && offset < farmNumberLevel * levelSpace && offset % levelSpace === 0;
 }
 
+/** Accept only the configured farm rectangle and its narrow entry/elevator corridor. */
+function inFarmFootprint(x, z) {
+    return Number.isFinite(x) && Number.isFinite(z) && FARM_REGIONS.some(([west, east, near, far]) =>
+        x >= west && x <= east && z >= near && z <= far);
+}
+
+/** Identify the elevator block and a small edge margin before sending incidental Shift. */
+function onElevatorFootprint(x = p.getX(), z = p.getZ()) {
+    const blockX = Math.floor(lodestoneX + 0.5), blockZ = Math.floor(lodeStoneZ + 0.5);
+    return Math.abs(x - blockX - 0.5) <= 0.7 && Math.abs(z - blockZ - 0.5) <= 0.7;
+}
+
+/** Stop outside the farm or active floor; only a centered, requested adjacent transfer may cross Y. */
+function checkFarmPosition(player = routePlayer(Player.getPlayer())) {
+    if (player == null) { releaseInputs(); throw new FatalRunError("Player is unavailable"); }
+    const x = player.getX(), y = player.getY(), z = player.getZ();
+    if (!inFarmFootprint(x, z)) {
+        releaseInputs();
+        throw new FatalRunError("Player is outside the configured farm boundary; movement stopped.");
+    }
+    const transit = elevatorTargetY !== null && !workingRow && isFarmFloor(currentY) &&
+        isFarmFloor(elevatorTargetY) && Math.abs(elevatorTargetY - currentY) <= levelSpace &&
+        Math.abs(x - lodestoneX - 0.5) <= ELEVATOR_XZ_TOLERANCE &&
+        Math.abs(z - lodeStoneZ - 0.5) <= ELEVATOR_XZ_TOLERANCE &&
+        y >= Math.min(currentY, elevatorTargetY) - ELEVATOR_Y_TOLERANCE &&
+        y <= Math.max(currentY, elevatorTargetY) + ELEVATOR_Y_TOLERANCE;
+    if (!Number.isFinite(y) || (!transit && (!isFarmFloor(Math.floor(y)) ||
+        (currentY !== undefined && Math.floor(y) !== currentY)))) {
+        releaseInputs();
+        throw new FatalRunError(`Player left the active farm floor Y=${currentY}; movement stopped at Y=${y}.`);
+    }
+}
+
+/** Reject exterior destinations or a straight leg cutting through an unconfigured exterior lane. */
+function checkFarmTarget(x, z) {
+    checkFarmPosition();
+    const reject = () => { releaseInputs(); throw new FatalRunError("Movement target or route is outside the configured farm boundary."); };
+    if (!inFarmFootprint(x, z)) reject();
+    const startX = p.getX(), startZ = p.getZ(), dx = x - startX, dz = z - startZ;
+    const cuts = [0, 1];
+    for (const [west, east, near, far] of FARM_REGIONS) {
+        for (const edge of [west, east]) if (dx !== 0) { const t = (edge - startX) / dx; if (t > 0 && t < 1) cuts.push(t); }
+        for (const edge of [near, far]) if (dz !== 0) { const t = (edge - startZ) / dz; if (t > 0 && t < 1) cuts.push(t); }
+    }
+    cuts.sort((a, b) => a - b);
+    for (let i = 1; i < cuts.length; i++) {
+        const t = (cuts[i - 1] + cuts[i]) / 2;
+        if (!inFarmFootprint(startX + dx * t, startZ + dz * t)) reject();
+    }
+}
+
 /**
  * Require a valid active floor and the player still standing on that floor.
  */
 function checkFarmFloor() {
+    checkFarmPosition();
     if (!isFarmFloor(currentY)) {
         const floors = Array.from(
             { length: farmNumberLevel },
@@ -1554,6 +1626,7 @@ function snapToCardinal(yaw) {
  * tolerance-dependent crouch and finally-based cleanup.
  */
 function walkToTreeCenter(x, z, tolerance = treeCenterTolerance) {
+    checkFarmTarget(x + 0.5, z + 0.5);
     const y = Math.floor(p.getY());
     const targetX = x + 0.5,
         targetZ = z + 0.5;
@@ -1691,6 +1764,7 @@ function centerRowStart() {
  * Preserve floor/time guards, transition correction handoff and cleanup.
  */
 function walkTo(x, z, precise = false, clearBridgeLeaves = false, sprint = false, clearedRow = false) {
+    checkFarmTarget(x + 0.5, z + 0.5);
     if (precise && isRowX(x) && isTreeZ(z)) return walkToTreeCenter(x, z);
     const tolerance = 0.2;
     const y = Math.floor(p.getY());
@@ -2514,6 +2588,7 @@ function discardInventoryItems() {
  * Retrace one saved return axis with the existing bounds, alignment and cleanup.
  */
 function walkInventoryReturnAxis(axis, target) {
+    checkFarmTarget(axis === "x" ? target : p.getX(), axis === "z" ? target : p.getZ());
     if (axis === "z" && isRowX(currentRow) && Math.abs(p.getX() - currentRow - 0.5) <= treeCenterTolerance)
         return walkClearedRow(currentRow, target - 0.5);
     // One continuous cardinal walk per return leg. Never dispatch to tree-centering taps.
@@ -2877,6 +2952,7 @@ function indexedSupplyAmount(entry, kind) {
 
 /** Prefer nearest known stock at/below the interrupted floor, then unknown lower chests, then explore upward. */
 function chooseSupplyFloor(floors, originY, kinds, checked) {
+    if (kinds.length === 0) return null;
     const pending = floors.filter((y) => !checked.has(y));
     const hasStock = (y) => kinds.some((kind) => indexedSupplyAmount(floorChestIndex.get(y), kind) > 0);
     const unknown = (y) => kinds.some((kind) => indexedSupplyAmount(floorChestIndex.get(y), kind) == null);
@@ -2898,23 +2974,7 @@ function requireCarriedSupplies() {
     for (const kind of ["saplings", "leafTools", "axes", "food"]) {
         if (stock[kind] <= 0) throw new SupplyNeededError(kind, "Out of " + kind);
     }
-    if (!toolBudgetFloors.has(currentY)) {
-        const targets = floorStockTargets();
-        const capacity = readToolCapacity(inv);
-        for (const kind of ["axes", "leafTools", "saplings", "food"]) {
-            if ((kind === "axes" || kind === "leafTools" ? capacity[kind] : stock[kind]) < targets[kind]) {
-                const request = new SupplyNeededError(kind, "Checking this floor's chest toward the preferred " + kind + " reserve.");
-                request.goalOnly = true;
-                throw request;
-            }
-        }
-        if (!floorChestIndex.has(currentY)) {
-            const request = new SupplyNeededError("supplies", "Indexing this floor's chest even though carried reserves already meet their goals.");
-            request.goalOnly = true;
-            throw request;
-        }
-        toolBudgetFloors.add(currentY);
-    }
+    // Reserves and an empty chest index never justify leaving productive work.
 }
 
 /** Retry a local chest check without treating an unopened or rejected menu as an empty chest. */
@@ -2951,15 +3011,24 @@ function ensureMinimumSuppliesAtElevator(initialReport) {
     workingRow = false;
     levelShiftActive = true;
     let firstReport = initialReport;
+    const resumeWithSupplies = () => {
+        if (currentY !== originY) travelToSupplyFloor(originY);
+        toolBudgetFloors.add(originY);
+        levelShiftStage = savedStage;
+        log("INFO", `Usable supplies confirmed; resuming the saved row at Y=${originY}.`);
+    };
     try {
         while (true) {
+            if (missing().length === 0) { resumeWithSupplies(); return; }
             const reports = new Map();
             if (firstReport != null && firstReport.floorY === originY) {
                 reports.set(originY, indexFloorChest(firstReport));
             }
             log("INFO", "Completely out of " + missing().join(", ") + "; using the floor-chest index for the nearest known stock at or below Y=" + originY + ", then exploring upward.");
             while (true) {
-                const floorY = chooseSupplyFloor(floors, originY, missing(), reports);
+                const needed = missing();
+                if (needed.length === 0) { resumeWithSupplies(); return; }
+                const floorY = chooseSupplyFloor(floors, originY, needed, reports);
                 if (floorY === null) break;
                 travelToSupplyFloor(floorY);
                 reports.set(floorY, indexFloorChest(checkFloorSupplyChest()));
@@ -2998,6 +3067,8 @@ function ensureMinimumSuppliesAtElevator(initialReport) {
 
 /** Visit the current floor's elevator chest and return to this row's original entry. */
 function resupplyFromRowEntry(reason) {
+    const missing = Object.entries(readSupplyStock(Player.openInventory())).filter(([, amount]) => amount <= 0);
+    if (missing.length === 0) return; // Revalidate stale or former goal-only requests before moving.
     const entryZ = dir === 0 ? zNorth : zSouth;
     let crossingRow = currentRow;
     if (entryZ === zSouth) {
@@ -3026,15 +3097,6 @@ function resupplyFromRowEntry(reason) {
         ensureMinimumSuppliesAtElevator(report);
         inv = Player.openInventory();
         inventoryWasFull = freeInventorySlots(inv) === 0;
-        while (true) {
-            try {
-                eat();
-                break;
-            } catch (error) {
-                if (!(error instanceof SupplyNeededError)) throw error;
-                ensureMinimumSuppliesAtElevator();
-            }
-        }
         walkTo(lodestoneX, zNorth);
         walkTo(crossingRow, zNorth);
         if (entryZ !== zNorth) walkClearedRow(crossingRow, entryZ);
@@ -3042,6 +3104,12 @@ function resupplyFromRowEntry(reason) {
         checkFarmFloor();
         if (!atBlockCenter(currentRow, entryZ, treeCenterTolerance))
             throw new Error("Did not reach the row entry after resupply at " + location());
+        try {
+            eat(); // The returned row entry is clear of the elevator's Shift activation.
+        } catch (error) {
+            if (!(error instanceof SupplyNeededError)) throw error;
+            log("INFO", "Meal used the last food; the next row check will request real replacements.");
+        }
     } catch (error) {
         if (isRunInterruption(error)) throw error;
         throw new FatalRunError("Supply route could not finish at " + location() + ": " + error);
@@ -3282,6 +3350,7 @@ function farmLevel(startX) {
                     `Working row X=${currentRow}, Y=${currentY}, heading ${dir === 0 ? "south" : "north"}.`,
                 );
                 if (!harvested) {
+                    eat(); // Meet low hunger at the safe row start, without a chest/index detour.
                     farmLine(pendingUpperCuts, replantRequired, blockedApproaches);
                     harvested = true;
                 }
@@ -3387,6 +3456,7 @@ function elevatorPlayer() {
     const player = routePlayer(Player.getPlayer());
     if (player == null) throw new FatalRunError("Elevator: no player (disconnected).");
     if (player.getHealth() <= 0) throw new FatalRunError("Elevator: player died.");
+    checkFarmPosition(player);
     if (Hud.getOpenScreen() != null) throw new Error("Elevator: a screen is open; no jump sent.");
     return player;
 }
@@ -3415,7 +3485,7 @@ function elevatorJump(down) {
 }
 
 /**
- * Try Space-up/Shift-down twice, then up-look/attack or down-look/use clicks.
+ * Try Space-up/Shift-down twice, then down-look/attack or down-look/use clicks.
  * Keep bounded settling, release on any Y change and confirm the expected adjacent floor.
  */
 function takeElevator(targetY) {
@@ -3460,7 +3530,7 @@ function takeElevator(targetY) {
         for (attempt = 1; attempt <= ELEVATOR_MAX_ATTEMPTS; attempt++) {
             const fallback = primaryPulses >= ELEVATOR_PRIMARY_ATTEMPTS;
             controlKey = fallback ? (descending ? "key.use" : "key.attack") : (descending ? "key.sneak" : "key.jump");
-            controlName = fallback ? (descending ? "look down/right click" : "look up/left click") : (descending ? "Shift" : "Space");
+            controlName = fallback ? (descending ? "look down/right click" : "look down/left click") : (descending ? "Shift" : "Space");
             held = 0;
             levelShiftStage = `elevator attempt ${attempt}/${ELEVATOR_MAX_ATTEMPTS}: prepare`;
             trace(
@@ -3478,7 +3548,7 @@ function takeElevator(targetY) {
                 if (fallback) {
                     const player = elevatorPlayer();
                     if (fallbackAim === null) fallbackAim = [player.getYaw(), player.getPitch()];
-                    player.lookAt(fallbackAim[0], descending ? 90 : -90);
+                    player.lookAt(fallbackAim[0], 90);
                 }
                 // Primary controls preserve the approach view; fallback settles its vertical aim.
                 const jumpAt = Date.now() + ELEVATOR_SETTLE_MS;
@@ -3494,7 +3564,7 @@ function takeElevator(targetY) {
                 const baselineY = readY();
                 if (fallback) {
                     const pitch = elevatorPlayer().getPitch();
-                    if (!Number.isFinite(pitch) || Math.abs(pitch - (descending ? 90 : -90)) > 1)
+                    if (!Number.isFinite(pitch) || Math.abs(pitch - 90) > 1)
                         throw new Error("Elevator click aim is not vertical; no click sent.");
                 }
                 const holdTicks = fallback ? ELEVATOR_CLICK_HOLD_TICKS :
@@ -3609,6 +3679,12 @@ function retryLevelShiftStep(label, action, sourceY, targetY) {
  */
 function moveToNextFloor(targetY) {
     const sourceY = currentY;
+    if (!isFarmFloor(targetY)) throw new FatalRunError("Next floor is outside the configured farm.");
+    const arrivingPlayer = routePlayer(Player.getPlayer());
+    if (arrivingPlayer != null && Math.abs(arrivingPlayer.getY() - targetY) <= ELEVATOR_Y_TOLERANCE)
+        currentY = targetY; // Accept an explicitly requested, already completed arrival before strict checks.
+    const savedWorkingRow = workingRow;
+    workingRow = false;
     levelShiftActive = true;
     try {
         if (Math.abs(elevatorPlayer().getY() - targetY) > ELEVATOR_Y_TOLERANCE) {
@@ -3625,7 +3701,10 @@ function moveToNextFloor(targetY) {
         }
         // Retry these individually: never repeat an elevator jump after arrival.
         let report;
-        retryLevelShiftStep("refill after arrival", () => { report = refillSapling(); }, sourceY, targetY);
+        const stock = readSupplyStock(Player.openInventory()), capacity = readToolCapacity(Player.openInventory());
+        const targets = floorStockTargets();
+        if (Object.keys(stock).some((kind) => (kind === "axes" || kind === "leafTools" ? capacity[kind] : stock[kind]) < targets[kind]))
+            retryLevelShiftStep("refill after arrival", () => { report = refillSapling(); }, sourceY, targetY);
         ensureMinimumSuppliesAtElevator(report);
         dir = 0;
         retryLevelShiftStep("enter next floor", () => walkTo(firstRowX, zNorth), sourceY, targetY);
@@ -3638,6 +3717,7 @@ function moveToNextFloor(targetY) {
         );
     } finally {
         levelShiftActive = false;
+        workingRow = savedWorkingRow;
     }
 }
 

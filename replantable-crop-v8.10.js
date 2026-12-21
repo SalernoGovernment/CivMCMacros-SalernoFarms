@@ -1,5 +1,5 @@
 /**
- * OneReplant V8.3 — long rows, wheat seed disposal and wheat-filled cargo slots.
+ * OneReplant V8.10 — staged local precision recovery without fine-error logout.
  * Existing supplies, depot travel, hunger, safety and cleanup are retained.
  * Run a location launcher, not this engine. F8 start/resume; hold F9 to pause;
  * F7+F8 at a fresh row end starts a new pass. Checkpoints last this game session.
@@ -16,7 +16,7 @@
 (function () {
     // ---- Launch contract: reject invalid configuration before touching inputs. ----
     if (typeof event === "undefined" || event == null || typeof event.getString !== "function")
-        throw new Error("Run Wheat-Zorweth-v1.1.js, Carrots-Zorweth-v8.5.js or another OneReplant launcher.");
+        throw new Error("Run Wheat-Zorweth.js, Carrots-Zorweth.js or Potato-PotatoBay.js.");
 
     function parameter(name) {
         const value = event.getString(name);
@@ -69,7 +69,7 @@
         return value;
     }
     const farm = readFarm();
-    const RELEASE_VERSION = "8.3";
+    const RELEASE_VERSION = "8.10";
     if (farm.rowSpacing !== 1 ||
         Math.abs(farm.firstPlant[farm.rowAxis] - Math.floor(farm.firstPlant[farm.rowAxis]) - 0.5) > 0.000001)
         throw new Error("Edge harvesting needs adjacent one-block rows configured at block centers.");
@@ -77,8 +77,21 @@
     if (!/^[a-z][a-z0-9_]*$/.test(CROP_TYPE))
         throw new Error("cropType must be a singular vanilla item name.");
     const CROP_ITEM = "minecraft:" + CROP_TYPE;
+    const SEED_ITEM = CROP_TYPE === "wheat" ? "minecraft:wheat_seeds" :
+        CROP_TYPE === "beetroot" ? "minecraft:beetroot_seeds" : null;
+    function readKeepSeeds() {
+        if (!SEED_ITEM) return false; // Ignore even malformed values for single-drop crops.
+        const raw = event.getString("keepSeeds");
+        if (raw == null || !String(raw).trim()) return false;
+        const value = String(raw).trim().toLowerCase();
+        if (["true", "yes", "1"].includes(value)) return true;
+        if (["false", "no", "0"].includes(value)) return false;
+        throw new Error("keepSeeds must be true/false or yes/no for wheat/beetroot.");
+    }
+    const KEEP_SEEDS = readKeepSeeds();
+    const FILTER_PRODUCE = SEED_ITEM !== null && !KEEP_SEEDS;
     const WASTE_ITEMS = new Set(CROP_TYPE === "potato" ? ["minecraft:poisonous_potato"] :
-        CROP_TYPE === "wheat" ? ["minecraft:wheat_seeds"] : []);
+        FILTER_PRODUCE ? [SEED_ITEM] : []);
     const threshold = parameter("logLevel").toUpperCase();
     if (!["DEBUG", "INFO", "ERROR", "OFF"].includes(threshold))
         throw new Error("Invalid logLevel.");
@@ -145,11 +158,19 @@
         ROW_ALIGNMENT: 0.035, // Keep the eye over the active block near its cleared-side edge.
         HARVEST_OFFSET: 0.44,
         HARVEST_PITCH: 50,
+        PICKUP_BATCH_ROWS: CROP_TYPE === "wheat" ? 5 : 0,
+        PICKUP_Z_STEP: 1,
+        PICKUP_TURN_RADIUS: 0.20,
+        PICKUP_CROSS_TRACK: 0.20,
         FINE_TIMEOUT_MS: 60000,
         FINE_MIN_PROGRESS: 0.001,
         FINE_BLOCKED_PULSES: 8,
         FINE_OSCILLATIONS: 6,
         FINE_MAX_PULSE_TICKS: 3,
+        FINE_RECOVERY_RADIUS: 0.75,
+        FINE_RETRY_WAIT_TICKS: 100,
+        FINE_SOFT_ENDPOINT: 0.25,
+        FINE_SOFT_TRAVEL: 0.20,
         DEPOSIT_WINDOW_MS: 10000,
         DEPOSIT_STALLED_PASSES: 3,
         DEPOSIT_PROGRESS_RETRY_MS: 1000,
@@ -165,10 +186,14 @@
         STOP_KEY: "key.keyboard.f9",
         RESET_KEY: "key.keyboard.f7",
         ARRIVAL: 0.12,
+        // Allow small arrival/coasting errors within the outer crop block's
+        // half-block footprint; never authorize a different exterior lane.
+        DEPOT_ROUTE_MARGIN: 0.35,
         STALL_TICKS: 100,
         FOOD_TICKS: 2600,
         DROPOFF_RETRY_MS: 30000,
         BRAKE_DISTANCE: 0.65,
+        TRAVEL_BRAKE_TICKS: 3, // Observed movement, not a guessed blocks/tick speed.
         SETTLE_TICKS: 4,
         MIN_DURABILITY: 10,
     };
@@ -184,6 +209,7 @@
         farm.rowSpacing,
         farm.plantSpacing,
         CROP_TYPE,
+        KEEP_SEEDS,
         RELEASE_VERSION,
     ]);
     let startRow = 0,
@@ -200,7 +226,7 @@
     let previousCropCount = null,
         previousHealth = null,
         previousAbsorption = null;
-    let wheatInventoryBusy = false;
+    let produceInventoryBusy = false;
     let runStopped = false,
         terminalFailure = null;
     const TOOL_TIERS = ["netherite", "diamond", "iron", "copper", "stone", "golden", "wooden"];
@@ -424,6 +450,8 @@
             throw new Error(
                 "Unexpected height: route requires flat feet Y near " + CFG.FLOOR_Y + ".",
             );
+        if (state && ["toChest", "unload", "eat", "return"].includes(state.phase))
+            validateDepotPosition({ x: p.getX(), z: p.getZ() });
         const lowHealth = health <= 6,
             lowFood = p.getFoodLevel() <= 6;
         if (lowHealth && !criticalHealth)
@@ -448,14 +476,12 @@
             );
         criticalHealth = lowHealth;
         criticalFood = lowFood;
-        if (state && !autoEating && !wheatInventoryBusy && p.getFoodLevel() < 20) maintainHunger();
+        if (state && !autoEating && !produceInventoryBusy && p.getFoodLevel() < 20) maintainHunger();
         return p;
     }
     function maintainHunger() {
         if (autoEating || player().getFoodLevel() >= 20) return;
-        const p = player(),
-            yaw = p.getYaw(),
-            pitch = p.getPitch();
+        const p = player();
         const held = Object.keys(keys).filter((name) => keys[name]);
         release();
         const inv = Player.openInventory(),
@@ -493,7 +519,6 @@
             try {
                 release();
                 Player.openInventory().setSelectedHotbarSlotIndex(selected);
-                p.lookAt(yaw, pitch);
                 wait(3);
             } finally {
                 autoEating = false;
@@ -518,12 +543,14 @@
     function wait(ticks) {
         for (let i = 0; i < ticks; i++) {
             check();
+            pickupCapacityCheck();
             Client.waitTick();
             check();
             const tickInventory = Player.openInventory();
             observeCrop(tickInventory);
+            pickupCapacityCheck();
             pumpDiscord();
-            if (!wheatInventoryBusy) notifyInventoryFull(tickInventory);
+            if (!produceInventoryBusy) notifyInventoryFull(tickInventory);
             if (++clock % 20 === 0) save();
             if (state && Date.now() - lastStatsLog >= CFG.STATS_LOG_SECONDS * 1000)
                 logStats("Progress.");
@@ -651,10 +678,16 @@
         return Math.hypot(target.x - p.getX(), target.z - p.getZ());
     }
     function arrived(p, target, lateralTolerance = CFG.ARRIVAL) {
-        return (
+        if (
             Math.abs(p.getX() - target.x) <= lateralTolerance &&
             Math.abs(p.getZ() - target.z) <= CFG.ARRIVAL
-        );
+        ) return true;
+        const accepted = state && state.fineArrival;
+        return !!accepted && accepted.context === fineContext() &&
+            Math.abs(accepted.target.x - target.x) < 0.000001 && Math.abs(accepted.target.z - target.z) < 0.000001 &&
+            accepted.requestedLateral === lateralTolerance && sameFineBlock(p, target) &&
+            Math.abs(p.getX() - target.x) <= accepted.xTolerance &&
+            Math.abs(p.getZ() - target.z) <= accepted.zTolerance;
     }
     function rowX(row) {
         return CFG.FIRST_X + row * farm.rowSpacing;
@@ -667,9 +700,10 @@
     // ---- One harvest lane: active crop with overlap toward older rows/exterior. ----
 
     function harvestTarget(row, plant) {
-        // 0.60-wide footprint: active 0.36 / cleared side 0.24 at the nominal target.
-        // The first field row overlaps the exterior; later rows overlap the previous row.
-        return { x: rowX(row) - CFG.HARVEST_OFFSET, z: plantZ(row, plant) };
+        // Actual perimeter rows are centered; an interior partial-pass start
+        // still overlaps its earlier row. A one-row field is centered too.
+        const perimeter = row === 0 || row === CFG.ROW_COUNT - 1;
+        return { x: rowX(row) - (perimeter ? 0 : CFG.HARVEST_OFFSET), z: plantZ(row, plant) };
     }
     function harvestAlignment() { return CFG.ROW_ALIGNMENT; }
 
@@ -723,7 +757,7 @@
         }, 0);
     }
     function observeCrop(inventory) {
-        if (!state || wheatInventoryBusy || routePlayer() === null) return;
+        if (!state || produceInventoryBusy || routePlayer() === null) return;
         const inv = inventory || Player.openInventory();
         const count = carriedSlots(inv).reduce((n, slot) => {
             const stack = inv.getSlot(slot);
@@ -770,8 +804,63 @@
     }
     function ensureHarvestTool() {
         const inv = Player.openInventory();
-        if (!usableTool(inv.getSlot(slots(inv, "hotbar")[0]))) equipTool();
+        if (!usableTool(inv.getSlot(slots(inv, "hotbar")[0]))) {
+            key("key.forward", false, true);
+            key("key.sprint", false, true);
+            equipTool();
+        }
         else inv.setSelectedHotbarSlotIndex(0);
+    }
+    let useBinding = null;
+    function useIsDown() {
+        if (useBinding === null) {
+            const raw = Client.getGameOptions().control.getRawKeys();
+            for (let i = 0; i < raw.length; i++) {
+                const bind = raw[i];
+                const name = typeof bind.getName === "function" ? bind.getName() :
+                    typeof bind.getId === "function" ? bind.getId() :
+                    typeof bind.method_1431 === "function" ? bind.method_1431() : "";
+                if (String(name) === "key.use") { useBinding = bind; break; }
+            }
+        }
+        if (useBinding === null) throw new Error("Cannot find Minecraft's use binding to validate harvesting.");
+        if (typeof useBinding.isDown === "function") return Boolean(useBinding.isDown());
+        if (typeof useBinding.isPressed === "function") return Boolean(useBinding.isPressed());
+        if (typeof useBinding.method_1434 === "function") return Boolean(useBinding.method_1434());
+        throw new Error("Cannot read Minecraft's use-binding state; check the installed JsMacros version.");
+    }
+    function ensureHarvestUse() {
+        check();
+        if (Hud.getOpenScreen() !== null) {
+            release();
+            throw new Error("A screen is open; close it before harvesting with right-click.");
+        }
+        ensureHarvestTool();
+        const validTool = () => {
+            const inv = Player.openInventory();
+            return Number(inv.getSelectedHotbarSlotIndex()) === 0 &&
+                usableTool(inv.getSlot(slots(inv, "hotbar")[0]));
+        };
+        if (validTool() && keys["key.use"] && useIsDown()) return;
+        // Stop travel before repairing a lost press or a replaced tool. CE
+        // ignores keyBind calls with a GUI open; a cached flag is not proof.
+        key("key.forward", false, true);
+        key("key.sprint", false, true);
+        for (let attempt = 0; attempt < 3; attempt++) {
+            check();
+            ensureHarvestTool();
+            key("key.use", true, true);
+            Client.waitTick();
+            check();
+            if (Hud.getOpenScreen() !== null)
+                throw new Error("A screen opened while confirming harvest use; close it, then resume.");
+            if (validTool() && useIsDown()) {
+                log("Harvest use binding down; usable Fortune tool selected.", "DEBUG");
+                return;
+            }
+        }
+        release();
+        throw new Error("Right-click/use could not be confirmed with a usable Fortune tool. Close any GUI, check controls, then resume.");
     }
     function equipFood() {
         const inv = Player.openInventory(),
@@ -849,12 +938,12 @@
         let dropped = 0;
         // Negative route X is always the earlier-row/exterior side, even on
         // alternating rows and after the field has been transposed to long rows.
-        const throwYaw = CROP_TYPE === "wheat" ? 90 : yaw + 180;
+        const throwYaw = FILTER_PRODUCE ? 90 : yaw + 180;
         try {
             wait(CFG.SETTLE_TICKS);
             // Re-scan wheat seeds after each action: eating may move a seed
             // stack out of the reserved food slot, and pickups may add a stack.
-            const limit = CROP_TYPE === "wheat" ? carriedSlots(inv).length * 2 : targets.length;
+            const limit = FILTER_PRODUCE ? carriedSlots(inv).length * 2 : targets.length;
             for (let index = 0; index < limit; index++) {
                 check();
                 p.lookAt(throwYaw, 0);
@@ -862,8 +951,8 @@
                 const delta = ((((p.getYaw() - throwYaw) % 360) + 540) % 360) - 180;
                 if (Math.abs(delta) > 1 || Math.abs(p.getPitch()) > 1)
                     throw new Error("Could not face the waste-disposal direction.");
-                const current = CROP_TYPE === "wheat" ? wheatPlayerInventory() : Player.openInventory();
-                const slot = CROP_TYPE === "wheat"
+                const current = FILTER_PRODUCE ? seedCropInventory() : Player.openInventory();
+                const slot = FILTER_PRODUCE
                     ? carriedSlots(current).find(slot => WASTE_ITEMS.has(itemId(current.getSlot(slot))))
                     : targets[index];
                 if (slot === undefined) break;
@@ -875,13 +964,13 @@
                     throw new Error("Waste drop was rejected. Inspect inventory, then resume.");
                 dropped += count;
             }
-            if (CROP_TYPE === "wheat" && carriedSlots(wheatPlayerInventory()).some(slot =>
-                WASTE_ITEMS.has(itemId(wheatPlayerInventory().getSlot(slot)))))
+            if (FILTER_PRODUCE && carriedSlots(seedCropInventory()).some(slot =>
+                WASTE_ITEMS.has(itemId(seedCropInventory().getSlot(slot)))))
                 throw new Error("Seeds keep entering inventory; move away from loose seeds, then resume.");
             log(
                 "Discarded " +
                     dropped +
-                    (CROP_TYPE === "wheat" ? " seeds toward earlier rows/exterior; " : " configured waste behind; ") +
+                    (FILTER_PRODUCE ? " seeds toward earlier rows/exterior; " : " configured waste behind; ") +
                     freeSlots() +
                     " free storage slots.",
             );
@@ -890,35 +979,35 @@
             p.lookAt(yaw, pitch);
         }
     }
-    // ---- Wheat cargo filter: ordinary inventory clicks, with cursor recovery. ----
-    function wheatPlayerInventory() {
+    // ---- Distinct-seed crops: produce-only filter, with cursor recovery. ----
+    function seedCropInventory() {
         const inv = Player.openInventory();
         if (String(inv.getClass().getSimpleName()) !== "PlayerInventory")
-            throw new Error("Close the container before arranging wheat cargo.");
+            throw new Error("Close the container before arranging produce cargo.");
         return inv;
     }
-    function wheatTotal(inv) {
+    function produceTotal(inv) {
         return carriedSlots(inv).reduce((n, slot) => n +
             (itemId(inv.getSlot(slot)) === CROP_ITEM ? Number(inv.getSlot(slot).getCount()) : 0), 0);
     }
-    function confirmWheatClick(predicate) {
+    function confirmProduceClick(predicate) {
         for (let tick = 0; tick < 20; tick++) {
             wait(1);
-            if (predicate(wheatPlayerInventory())) return;
+            if (predicate(seedCropInventory())) return;
         }
-        throw new Error("Wheat inventory click was not confirmed; inspect inventory, then resume.");
+        throw new Error("Produce inventory click was not confirmed; inspect inventory, then resume.");
     }
-    function restoreWheatCursor(source) {
+    function restoreProduceCursor(source) {
         // Cleanup must finish even if F9 was pressed while a stack was carried.
         // Never click outside the inventory or use closeAndDrop.
         for (let pass = 0; pass < 2; pass++) {
-            let inv = wheatPlayerInventory();
+            let inv = seedCropInventory();
             if (inv.getHeld().isEmpty()) return;
             if (itemId(inv.getHeld()) !== CROP_ITEM)
-                throw new Error("Unexpected cursor item while restoring wheat; clear it manually.");
+                throw new Error("Unexpected cursor item while restoring produce; clear it manually.");
             const targets = [source].concat(depositSlots(inv).filter(slot => slot !== source));
             for (const slot of targets) {
-                inv = wheatPlayerInventory();
+                inv = seedCropInventory();
                 if (inv.getHeld().isEmpty()) return;
                 const target = inv.getSlot(slot);
                 if (!target.isEmpty() && (itemId(target) !== CROP_ITEM || Number(target.getCount()) >= 64)) continue;
@@ -926,23 +1015,23 @@
                 Client.waitTick(2);
             }
         }
-        if (!wheatPlayerInventory().getHeld().isEmpty())
-            throw new Error("Could not restore the held wheat stack; clear the cursor before resuming.");
+        if (!seedCropInventory().getHeld().isEmpty())
+            throw new Error("Could not restore the held produce stack; clear the cursor before resuming.");
     }
-    function spreadWheat() {
-        if (CROP_TYPE !== "wheat") return;
-        let inv = wheatPlayerInventory();
-        if (!inv.getHeld().isEmpty()) throw new Error("Clear the inventory cursor before arranging wheat.");
+    function spreadProduce() {
+        if (!FILTER_PRODUCE) return;
+        let inv = seedCropInventory();
+        if (!inv.getHeld().isEmpty()) throw new Error("Clear the inventory cursor before arranging produce.");
         if (!freeSlots(inv)) return;
         observeCrop(inv);
-        const before = wheatTotal(inv);
+        const before = produceTotal(inv);
         let source = null;
-        wheatInventoryBusy = true;
+        produceInventoryBusy = true;
         release();
         try {
             while (true) {
                 check();
-                inv = wheatPlayerInventory();
+                inv = seedCropInventory();
                 const empty = depositSlots(inv).filter(slot => inv.getSlot(slot).isEmpty());
                 const donors = depositSlots(inv).filter(slot => itemId(inv.getSlot(slot)) === CROP_ITEM &&
                     Number(inv.getSlot(slot).getCount()) > 1);
@@ -951,30 +1040,30 @@
                 source = donors[0];
                 const count = Number(inv.getSlot(source).getCount());
                 inv.click(source, 0);
-                confirmWheatClick(current => itemId(current.getHeld()) === CROP_ITEM &&
+                confirmProduceClick(current => itemId(current.getHeld()) === CROP_ITEM &&
                     Number(current.getHeld().getCount()) === count && current.getSlot(source).isEmpty());
                 for (const slot of empty) {
                     check();
-                    inv = wheatPlayerInventory();
+                    inv = seedCropInventory();
                     const held = Number(inv.getHeld().getCount());
                     if (held <= 1) break; // Keep one for the donor slot too.
                     if (!inv.getSlot(slot).isEmpty()) continue;
-                    inv.click(slot, 1); // Vanilla right-click places one wheat.
-                    confirmWheatClick(current => itemId(current.getSlot(slot)) === CROP_ITEM &&
+                    inv.click(slot, 1); // Vanilla right-click places one produce item.
+                    confirmProduceClick(current => itemId(current.getSlot(slot)) === CROP_ITEM &&
                         Number(current.getSlot(slot).getCount()) === 1 &&
                         Number(current.getHeld().getCount()) === held - 1);
                 }
-                restoreWheatCursor(source);
+                restoreProduceCursor(source);
                 source = null;
             }
         } finally {
             try {
-                if (source !== null && Player.getPlayer() !== null) restoreWheatCursor(source);
+                if (source !== null && Player.getPlayer() !== null) restoreProduceCursor(source);
             } finally {
-                wheatInventoryBusy = false;
+                produceInventoryBusy = false;
                 // Rearranging is not a pickup. Count only a net increase while busy.
                 if (Player.getPlayer() !== null) {
-                    const after = wheatTotal(Player.openInventory());
+                    const after = produceTotal(Player.openInventory());
                     if (state) state.collectedItems += Math.max(0, after - before);
                     previousCropCount = after;
                 }
@@ -982,20 +1071,20 @@
             }
         }
     }
-    function maintainWheatCargo() {
-        if (CROP_TYPE !== "wheat") return;
+    function maintainSeedCargo() {
+        if (!FILTER_PRODUCE) return;
         discardWaste();
         // Occupy the reserved food hotbar slot when carried food is available.
-        const inv = wheatPlayerInventory();
+        const inv = seedCropInventory();
         if (inv.getSlot(slots(inv, "hotbar")[1]).isEmpty() &&
             carriedSlots(inv).some(slot => FOOD_ITEMS.has(itemId(inv.getSlot(slot))))) {
             equipFood();
             ensureHarvestTool();
         }
-        spreadWheat();
+        spreadProduce();
     }
-    function chooseWheatReserve(inv) {
-        if (CROP_TYPE !== "wheat" || state.resumePhase === "finish") return null;
+    function chooseProduceReserve(inv) {
+        if (!FILTER_PRODUCE || state.resumePhase === "finish") return null;
         let best = null, count = 0;
         for (const section of ["main", "hotbar"]) {
             slots(inv, section).forEach((slot, index) => {
@@ -1008,12 +1097,12 @@
         }
         return best;
     }
-    function wheatReserveSlot(inv) {
-        const reserve = CROP_TYPE === "wheat" && state && state.deposit && state.deposit.reserve;
+    function produceReserveSlot(inv) {
+        const reserve = FILTER_PRODUCE && state && state.deposit && state.deposit.reserve;
         return reserve ? slots(inv, reserve.section)[reserve.index] : undefined;
     }
     function depositCropCount(inv) {
-        const slot = wheatReserveSlot(inv);
+        const slot = produceReserveSlot(inv);
         const stack = slot === undefined ? null : inv.getSlot(slot);
         return cropCount(inv) - (stack && itemId(stack) === CROP_ITEM ? Number(stack.getCount()) : 0);
     }
@@ -1023,7 +1112,105 @@
         return cropCapacity() === 0;
     }
     // ---- Existing walking and settled precision corrections. ----
-    function correctPosition(target, harvest, lateralTolerance) {
+    function finePositionError(message) {
+        const error = new Error(message);
+        error.finePosition = true;
+        return error;
+    }
+    function fineContext() {
+        return state ? JSON.stringify([state.phase, state.row, state.plant, state.waypoint, state.pickup?.waypoint]) : "";
+    }
+    function sameFineBlock(p, target) {
+        const at = toWorldPoint(p.getX(), p.getZ()), goal = toWorldPoint(target.x, target.z);
+        return Math.floor(at.x) === Math.floor(goal.x) && Math.floor(at.z) === Math.floor(goal.z);
+    }
+    function localFineRecovery(target) {
+        const p = check(), point = { x: p.getX(), z: p.getZ() };
+        return distance(p, target) <= CFG.FINE_RECOVERY_RADIUS &&
+            (insideFarm(point, CFG.DEPOT_ROUTE_MARGIN) || onDepotCorridor(point)) &&
+            (insideFarm(target, CFG.DEPOT_ROUTE_MARGIN) || onDepotCorridor(target));
+    }
+    function resetFineInputs(ticks) {
+        check();
+        if (Hud.getOpenScreen() !== null) {
+            const inv = Player.openInventory();
+            accountDeposit(inv);
+            inv.close();
+            Client.waitTick(2);
+        }
+        release();
+        wait(ticks);
+        release();
+    }
+    function fineBackoff(target) {
+        const p = check(), at = { x: p.getX(), z: p.getZ() };
+        let next;
+        if (insideFarm(at, 0)) {
+            const b = farmBounds(), middle = (b.minZ + b.maxZ) / 2;
+            next = { x: at.x, z: Math.max(b.minZ, Math.min(b.maxZ, target.z + (target.z < middle ? 0.35 : -0.35))) };
+        } else if (onDepotCorridor(at)) {
+            const exit = depotExit(), span = Math.hypot(exit.x - at.x, exit.z - at.z);
+            if (span < 0.001) return;
+            const step = Math.min(0.25, span);
+            next = { x: at.x + (exit.x - at.x) / span * step, z: at.z + (exit.z - at.z) / span * step };
+        }
+        if (!next || Math.hypot(next.x - at.x, next.z - at.z) > 0.45 ||
+            (!insideFarm(next) && !onDepotCorridor(next))) return;
+        finePositionAttempt(next, false, CFG.ARRIVAL, 1);
+    }
+    function acceptFineArrival(target, lateralTolerance) {
+        if (!state || !localFineRecovery(target)) return false;
+        const p = check(), narrow = lateralTolerance < CFG.ARRIVAL;
+        const xTolerance = narrow ? lateralTolerance : CFG.FINE_SOFT_TRAVEL;
+        const zTolerance = narrow ? CFG.FINE_SOFT_ENDPOINT : CFG.FINE_SOFT_TRAVEL;
+        if (!sameFineBlock(p, target) || Math.abs(p.getX() - target.x) > xTolerance ||
+            Math.abs(p.getZ() - target.z) > zTolerance) return false;
+        state.fineArrival = { context: fineContext(), target: { x: target.x, z: target.z },
+            requestedLateral: lateralTolerance, xTolerance, zTolerance };
+        state.fineRecovery = null;
+        log("Fine arrival accepted in the same target block after retries at " + location() +
+            "; lateral tolerance=" + xTolerance + ", endpoint tolerance=" + zTolerance + ".", "INFO");
+        save();
+        return true;
+    }
+    function correctPosition(target, harvest, lateralTolerance = CFG.ARRIVAL) {
+        let cycles = 0;
+        release();
+        while (true) {
+            if (state && state.fineRecovery) state.fineRecovery.waiting = false;
+            for (let stage = 0; stage < 3; stage++) {
+                try {
+                    if (stage) resetFineInputs(stage === 1 ? 12 : 6);
+                    if (stage === 2) {
+                        try { fineBackoff(target); }
+                        catch (error) { if (!error.finePosition) throw error; }
+                        resetFineInputs(6);
+                    }
+                    finePositionAttempt(target, harvest, lateralTolerance, stage);
+                    if (state) state.fineRecovery = null;
+                    release();
+                    return;
+                } catch (error) {
+                    release();
+                    if (!error.finePosition || !localFineRecovery(target)) throw error;
+                    if (state) state.fineRecovery = { target: { x: target.x, z: target.z },
+                        stage, cycles, waiting: false, reason: String(error.message) };
+                    save();
+                    log("Fine positioning retry " + (stage + 1) + "/3 at " + location() +
+                        ": " + error.message, "INFO");
+                }
+            }
+            if (acceptFineArrival(target, lateralTolerance)) return;
+            cycles++;
+            if (state) state.fineRecovery = { target: { x: target.x, z: target.z },
+                stage: 3, cycles, waiting: true, reason: "Local precision still unresolved" };
+            save();
+            log("Waiting with inputs released before another fine-positioning attempt at " + location() +
+                ". Progress retained; hold F9 to pause. No logout for this local adjustment.", "INFO");
+            resetFineInputs(CFG.FINE_RETRY_WAIT_TICKS);
+        }
+    }
+    function finePositionAttempt(target, harvest, lateralTolerance, profile = 0) {
         const started = Date.now();
         const startingDistance = distance(check(), target);
         let blocked = 0,
@@ -1033,7 +1220,7 @@
         let pulses = 0;
         while (!arrived(check(), target, lateralTolerance)) {
             if (Date.now() - started >= CFG.FINE_TIMEOUT_MS)
-                throw new Error(
+                throw finePositionError(
                     "Fine positioning time limit reached after " +
                         pulses +
                         " measured pulses at " +
@@ -1051,15 +1238,30 @@
             // absolute error inside its own (different) tolerance.
             const axis = Math.abs(dx) > lateralTolerance ? "x" : "z";
             const tolerance = axis === "x" ? lateralTolerance : CFG.ARRIVAL;
-            const yaw = axis === "x" ? -90 : 0;
+            let yaw = axis === "x" ? -90 : 0;
+            const previousStep = motion[axis];
+            const errorNow = axis === "x" ? dx : dz;
+            // A minimum one-tick straight crouch step can exceed the entire
+            // tolerance window. Reduce its projection onto the correction axis
+            // rather than widening the harvest lane or repeating the same overshoot.
+            const oblique = previousStep && previousStep.perTick > tolerance * 2 &&
+                Math.abs(errorNow) < previousStep.perTick * 1.5;
+            if (oblique) {
+                const along = Math.max(0.05, Math.min(0.5, Math.abs(errorNow) / previousStep.perTick * 0.5));
+                const across = Math.sqrt(1 - along * along);
+                const vx = axis === "x" ? Math.sign(dx) * along : Math.sign(dx || 1) * across;
+                const vz = axis === "z" ? Math.sign(dz) * along : Math.sign(dz || 1) * across;
+                yaw = Math.atan2(-vx, vz) * 180 / Math.PI;
+            }
             key("key.sprint", false);
             key("key.sneak", true);
             try {
+                if (profile === 2) yaw = Math.atan2(-dx, dz) * 180 / Math.PI;
                 p.lookAt(yaw, harvest ? 90 : 0);
-                wait(3);
+                wait(profile ? 6 : 3);
                 const aimError = ((((p.getYaw() - yaw) % 360) + 540) % 360) - 180;
                 if (Math.abs(aimError) > 1)
-                    throw new Error(
+                    throw finePositionError(
                         "Camera did not settle for final positioning; stopping before movement.",
                     );
                 const before = { x: p.getX(), z: p.getZ() };
@@ -1067,7 +1269,7 @@
                 const previous = motion[axis];
                 // Start with one crouched tick. Adapt only to measured settled
                 // displacement on this axis; never use a guessed walking speed.
-                const pulse =
+                const pulse = profile || oblique ? 1 :
                     previous && previous.perTick > CFG.FINE_MIN_PROGRESS
                         ? Math.max(
                               1,
@@ -1080,14 +1282,14 @@
                               ),
                           )
                         : 1;
-                const stepKey = error >= 0 ? "key.forward" : "key.back";
-                key(stepKey, true);
+                const stepKey = profile === 2 || oblique || error >= 0 ? "key.forward" : "key.back";
+                key(stepKey, true, true);
                 try {
                     wait(pulse);
                 } finally {
                     key(stepKey, false, true);
                 }
-                wait(CFG.SETTLE_TICKS);
+                wait(profile ? 12 : CFG.SETTLE_TICKS);
                 const afterPlayer = check(),
                     after = { x: afterPlayer.getX(), z: afterPlayer.getZ() };
                 if (distance(afterPlayer, target) > startingDistance + 3)
@@ -1106,7 +1308,7 @@
                     bestError = totalError;
                     reversals = 0;
                 } else if (error * afterError < 0) reversals++;
-                motion[axis] = { perTick: Math.abs(displacement) / pulse };
+                if (!oblique) motion[axis] = { perTick: Math.abs(displacement) / pulse };
                 pulses++;
                 if (LOG_LEVELS.DEBUG)
                     log(
@@ -1116,6 +1318,7 @@
                             axis +
                             " ticks=" +
                             pulse +
+                            " projected=" + !!oblique +
                             " before=" +
                             JSON.stringify(before) +
                             " after=" +
@@ -1134,7 +1337,7 @@
                     );
                 if (arrived(afterPlayer, target, lateralTolerance)) return;
                 if (reversals >= CFG.FINE_OSCILLATIONS)
-                    throw new Error(
+                    throw finePositionError(
                         "Fine positioning oscillation after " +
                             pulses +
                             " measured pulses at " +
@@ -1144,7 +1347,7 @@
                             ". Progress retained.",
                     );
                 if (blocked >= CFG.FINE_BLOCKED_PULSES)
-                    throw new Error(
+                    throw finePositionError(
                         "Fine positioning blocked: no useful progress for " +
                             blocked +
                             " pulses at " +
@@ -1160,9 +1363,12 @@
     }
     function moveTo(target, harvest, sprint, laneChange = false) {
         if (harvest) return harvestMoveTo(target);
+        // All ordinary non-harvest travel sprints. Keep the legacy argument
+        // position for callers; final braking/precision must still stop safely.
         let p = check(),
             best = distance(p, target),
-            stale = 0;
+            stale = 0,
+            travelStep = 0;
         const limit = Math.ceil(best * 120 + 400);
         const tolerance = laneChange ? harvestAlignment() : CFG.ARRIVAL;
         let laneFollowThrough = !!laneChange;
@@ -1194,15 +1400,18 @@
                         ". Clear the route, then resume.",
                 );
             if (d > best + 3) throw new Error("Unexpected displacement; stopping.");
-            // Brake BEFORE changing direction close to an exact waypoint. Apply one
-            // walking tick at a time, measured only after momentum has settled.
-            if (d <= CFG.BRAKE_DISTANCE) {
+            // At higher travel speeds a fixed 0.65-block brake can cross the
+            // waypoint during coast-down. Include the last measured tick and
+            // a conservative stopping allowance before exact correction.
+            const brakeDistance = Math.max(CFG.BRAKE_DISTANCE,
+                travelStep * CFG.TRAVEL_BRAKE_TICKS + CFG.ARRIVAL);
+            if (d <= brakeDistance) {
                 if (laneFollowThrough) {
                     laneFollowThrough = false;
                     const laneYaw =
                         (Math.atan2(-(target.x - p.getX()), target.z - p.getZ()) * 180) / Math.PI;
                     p.lookAt(laneYaw, 0);
-                    key("key.sprint", false);
+                    key("key.sprint", true);
                     key("key.forward", true);
                     wait(CFG.LANE_CHANGE_EXTRA_TICKS);
                     // Re-measure before settling; this allowance applies once per row entry.
@@ -1220,18 +1429,78 @@
             p.lookAt(yaw, 0);
             key("key.sneak", false);
             key("key.forward", true);
-            // Brake to a walk at turns/arrivals to keep sprint momentum inside the strip.
-            key("key.sprint", !!sprint && d > 0.7);
+            key("key.sprint", true);
+            const before = { x: p.getX(), z: p.getZ() };
             wait(1);
+            const after = check();
+            travelStep = Math.hypot(after.getX() - before.x, after.getZ() - before.z);
         }
         throw new Error("Waypoint timed out; stopping.");
     }
 
     // ---- Depot travel, verified deposits and retry recovery. ----
+    function farmBounds() {
+        return { minX: CFG.FIRST_X, maxX: rowX(CFG.ROW_COUNT - 1), minZ: CFG.NEAR_Z, maxZ: CFG.FAR_Z };
+    }
+    function insideFarm(point, margin = 0) {
+        const b = farmBounds();
+        return point.x >= b.minX - margin && point.x <= b.maxX + margin &&
+            point.z >= b.minZ - margin && point.z <= b.maxZ + margin;
+    }
+    function clampToFarm(point) {
+        const b = farmBounds();
+        return { x: Math.max(b.minX, Math.min(b.maxX, point.x)),
+            z: Math.max(b.minZ, Math.min(b.maxZ, point.z)) };
+    }
+    function depotExit() { return clampToFarm(CFG.CHEST_STAND); }
+    function onDepotCorridor(point) {
+        const a = depotExit(), b = CFG.CHEST_STAND;
+        const dx = b.x - a.x, dz = b.z - a.z, length2 = dx * dx + dz * dz;
+        const t = length2 ? Math.max(0, Math.min(1, ((point.x - a.x) * dx + (point.z - a.z) * dz) / length2)) : 0;
+        return Math.hypot(point.x - a.x - t * dx, point.z - a.z - t * dz) <= CFG.DEPOT_ROUTE_MARGIN;
+    }
+    function validateDepotPosition(point) {
+        if (!insideFarm(point, CFG.DEPOT_ROUTE_MARGIN) && !onDepotCorridor(point))
+            throw new Error("Depot travel left the farm and aligned chest corridor at world " +
+                JSON.stringify(toWorldPoint(point.x, point.z)) + ". Return inside the farm before resuming.");
+    }
+    function depotRouteFrom(origin) {
+        const stand = { x: CFG.CHEST_STAND.x, z: CFG.CHEST_STAND.z };
+        const exit = depotExit(), b = farmBounds(), route = [];
+        let previous = origin;
+        const add = point => {
+            if (Math.hypot(point.x - previous.x, point.z - previous.z) > 0.000001) {
+                route.push({ x: point.x, z: point.z }); previous = point;
+            }
+        };
+        if (!insideFarm(origin, CFG.DEPOT_ROUTE_MARGIN)) {
+            // A retry already on the final straight approach may finish it;
+            // never invent a shortcut through an unrelated outside area.
+            validateDepotPosition(origin);
+            add(stand);
+            return route;
+        }
+        const start = clampToFarm(origin);
+        add(start);
+        const outsideX = stand.x < b.minX || stand.x > b.maxX;
+        const outsideZ = stand.z < b.minZ || stand.z > b.maxZ;
+        // Align parallel to the boundary while still inside the farm, then
+        // approach the closest boundary point. Only the last leg leaves it.
+        if (outsideX && !outsideZ) add({ x: start.x, z: exit.z });
+        else add({ x: exit.x, z: start.z });
+        add(exit);
+        add(stand);
+        return route;
+    }
+    function returnDepotRoute() {
+        const outbound = state.depotRoute || depotRouteFrom(state.tripOrigin);
+        return outbound.slice(0, -1).reverse().concat([{ x: state.tripOrigin.x, z: state.tripOrigin.z }]);
+    }
     function beginTrip(resumePhase) {
         release();
         const p = player();
         state.tripOrigin = { x: p.getX(), z: p.getZ() };
+        state.depotRoute = depotRouteFrom(state.tripOrigin);
         state.lastCollectionItems = state.collectedItems - state.collectionBaseline;
         state.collectionBaseline = state.collectedItems;
         state.deposit = null;
@@ -1258,9 +1527,9 @@
     function ensureDropoffPosition() {
         release();
         if (!arrived(check(), CFG.CHEST_STAND)) {
-            // All fresh-row starts use the same near-edge corridor and depot.
-            moveTo({ x: player().getX(), z: CFG.NEAR_Z }, false, true);
-            moveTo(CFG.CHEST_STAND, false, true);
+            const p = player();
+            for (const point of depotRouteFrom({ x: p.getX(), z: p.getZ() }))
+                moveTo(point, false, true);
         }
         release();
         wait(CFG.SETTLE_TICKS);
@@ -1297,7 +1566,7 @@
         if (!inv.getHeld().isEmpty())
             throw new Error("Clear the item on your inventory cursor first.");
         if (!state.deposit) {
-            state.deposit = { remaining: 0, items: 0, complete: false, reserve: chooseWheatReserve(inv) };
+            state.deposit = { remaining: 0, items: 0, complete: false, reserve: chooseProduceReserve(inv) };
             state.deposit.remaining = depositCropCount(inv);
         }
         else accountDeposit(inv);
@@ -1307,7 +1576,7 @@
         while (Date.now() - started < CFG.DEPOSIT_WINDOW_MS) {
             const beforePass = state.deposit.remaining;
             const targets = depositSlots(inv).filter(
-                (slot) => itemId(inv.getSlot(slot)) === CROP_ITEM && slot !== wheatReserveSlot(inv),
+                (slot) => itemId(inv.getSlot(slot)) === CROP_ITEM && slot !== produceReserveSlot(inv),
             );
             for (const slot of targets) {
                 check();
@@ -1433,13 +1702,7 @@
             release();
             if (check().getFoodLevel() >= 20) return; // No food setup needed when already full.
             wait(6); // Brake completely before selecting food or holding use.
-            const p = check(),
-                target = returnTarget() || { x: p.getX(), z: p.getZ() + 1 };
-            const dx = target.x - p.getX(),
-                dz = target.z - p.getZ();
-            // Turn toward the first leg back into the field; tilt up to avoid the chest.
-            p.lookAt(Math.abs(dx) > CFG.ARRIVAL ? (dx > 0 ? -90 : 90) : dz >= 0 ? 0 : 180, -70);
-            wait(3);
+            // Keep the current yaw/pitch: eating does not steer the camera.
             try {
                 let elapsed = 0,
                     servings = 0;
@@ -1528,6 +1791,7 @@
                         "; or use F7+F8 at a fresh row end to begin a new pass.",
                 );
             state = candidate;
+            state.fineRecovery = null; // Re-evaluate any paused local adjustment from fresh inputs.
             startRow = state.startRow;
             // Resume preserves work, but an in-flight cycle is not a new
             // representative calibration sample in this invocation.
@@ -1567,6 +1831,7 @@
                 collectionBaseline: 0,
                 lastCollectionItems: 0,
                 completedRows: startRow,
+                pickupStartRow: startRow,
             };
         }
         observeCrop(); // Baseline starting inventory; never count it as new harvest.
@@ -1574,7 +1839,7 @@
         if (!state.cycle) startCycle();
         save();
         equipTool();
-        if (state.phase === "harvest") maintainWheatCargo();
+        if (state.phase === "harvest") maintainSeedCargo();
         log(
             "Edge-overlap harvest until full; running " +
                 state.phase +
@@ -1590,7 +1855,10 @@
                 beginTrip("harvest");
                 return false;
             }
+            ensureHarvestUse();
             wait(1);
+            if (needsUnload()) { beginTrip("harvest"); return false; }
+            ensureHarvestUse();
         }
         if (needsUnload()) { beginTrip("harvest"); return false; }
         return true;
@@ -1620,7 +1888,7 @@
                 key("key.forward", false, true);
                 key("key.sprint", false, true);
                 p.lookAt(yaw, 90);
-                key("key.use", true);
+                ensureHarvestUse();
                 if (!harvestWait(6)) return false;
                 if (!arrived(check(), target, harvestAlignment())) continue;
                 return true;
@@ -1642,7 +1910,7 @@
             p.lookAt(yaw, pitch);
             key("key.sneak", false);
             key("key.sprint", false);
-            key("key.use", true);
+            ensureHarvestUse();
             key("key.forward", true);
             if (!harvestWait(1)) return false;
         }
@@ -1669,28 +1937,132 @@
         release();
         // Keep the completed row/cursor until hygiene succeeds. A paused check
         // resumes here without skipping a row or replaying its harvest.
-        maintainWheatCargo();
+        maintainSeedCargo();
+        finishRow();
+    }
+    function finishRow() {
+        state.phase = "harvest";
         state.row++;
         state.completedRows = state.row;
         state.plant = 0;
         log("Harvested row " + state.row + "/" + CFG.ROW_COUNT + ".");
+        save();
+        const first = state.pickupStartRow ?? state.startRow;
+        if (CFG.PICKUP_BATCH_ROWS && (state.row - first >= CFG.PICKUP_BATCH_ROWS || state.row >= CFG.ROW_COUNT)) {
+            const last = state.row - 1;
+            state.pickup = {
+                firstRow: first,
+                lastRow: last,
+                entryZ: plantZ(last, CFG.ROW_LENGTH - 1),
+                waypoint: 0,
+            };
+            state.phase = "pickup";
+            save();
+            log("Zigzag collecting completed rows " + (first + 1) + "-" + state.row + ".");
+            return;
+        }
+        if (state.row >= CFG.ROW_COUNT) beginTrip("finish");
+        else if (needsUnload()) beginTrip("harvest");
+    }
+
+    function pickupCapacityCheck() {
+        if (!state || state.phase !== "pickup" || produceInventoryBusy || cropCapacity() > 0) return;
+        beginTrip("pickup");
+        const interrupted = new Error("Pickup inventory full; depositing before resuming collection.");
+        interrupted.pickupTrip = true;
+        throw interrupted;
+    }
+    function pickupRoute() {
+        const group = state.pickup;
+        const low = rowX(group.firstRow), high = rowX(group.lastRow);
+        const entry = group.entryZ;
+        const exit = entry === CFG.FAR_Z ? CFG.NEAR_Z : CFG.FAR_Z;
+        const span = Math.abs(exit - entry);
+        const diagonals = Math.max(1, Math.ceil(span / CFG.PICKUP_Z_STEP));
+        const route = [{ x: high, z: entry }, { x: low, z: entry }];
+        // Cross the harvested strip repeatedly while progressing to the other
+        // long-row end. Both end caps are covered; no unharvested row is used.
+        for (let i = 1; i <= diagonals; i++)
+            route.push({ x: i % 2 ? high : low, z: entry + (exit - entry) * i / diagonals });
+        route.push({ x: route[route.length - 1].x === high ? low : high, z: exit });
+        if (route[route.length - 1].x !== high) route.push({ x: high, z: exit });
+        return route;
+    }
+    function pickupMoveTo(target) {
+        const initial = check(), start = { x: initial.getX(), z: initial.getZ() };
+        const dx = target.x - start.x, dz = target.z - start.z;
+        const span = Math.hypot(dx, dz);
+        let best = span, stale = 0;
+        const limit = Math.ceil(span * 120 + 400);
+        key("key.use", false, true);
+        key("key.attack", false, true);
+        key("key.sneak", false);
+        for (let tick = 0; tick < limit; tick++) {
+            const p = check(), d = distance(p, target);
+            const passed = span > 0 && (p.getX() - target.x) * dx + (p.getZ() - target.z) * dz >= 0;
+            const crossTrack = span > 0 ? Math.abs((p.getX() - start.x) * dz - (p.getZ() - start.z) * dx) / span : 0;
+            if (d > best + 3) throw new Error("Unexpected zigzag displacement; progress retained.");
+            if (d <= CFG.PICKUP_TURN_RADIUS || (passed && crossTrack <= CFG.PICKUP_CROSS_TRACK)) return;
+            if (d < best - 0.025) { best = d; stale = 0; }
+            else if (++stale > CFG.STALL_TICKS) throw new Error("Zigzag pickup stalled; progress retained.");
+            p.lookAt(Math.atan2(-(target.x - p.getX()), target.z - p.getZ()) * 180 / Math.PI, 0);
+            key("key.forward", true);
+            key("key.sprint", true);
+            wait(1);
+        }
+        throw new Error("Zigzag pickup timed out; progress retained.");
+    }
+    function collectRow() {
+        release();
+        const route = pickupRoute();
+        try {
+            pickupCapacityCheck();
+            while (state.pickup.waypoint < route.length) {
+                const target = route[state.pickup.waypoint];
+                // Check inside every wait too, including a precision correction.
+                // A full load saves this unfinished waypoint and actual position.
+                const exitZ = state.pickup.entryZ === CFG.FAR_Z ? CFG.NEAR_Z : CFG.FAR_Z;
+                // End caps use sprint travel with braking so momentum cannot
+                // carry the player past the farm ends. Interior turns flow.
+                if (target.z === state.pickup.entryZ || target.z === exitZ)
+                    moveTo(target, false, true);
+                else pickupMoveTo(target);
+                pickupCapacityCheck();
+                state.pickup.waypoint++;
+                save();
+            }
+            release();
+            wait(CFG.SETTLE_TICKS);
+            state.phase = "rowCleanup";
+            save();
+        } catch (error) {
+            if (!error.pickupTrip) throw error;
+            log(error.message);
+        }
+    }
+    function finishPickup() {
+        const end = pickupRoute().slice(-1)[0];
+        state.pickupStartRow = state.pickup.lastRow + 1;
+        // Collection ends at the opposite end of the long rows. Start the next
+        // harvest there instead of making an extra full-length return trip.
+        if (state.row < CFG.ROW_COUNT) {
+            const nextStartsFar = end.z === CFG.FAR_Z;
+            state.startFar = (state.row - state.startRow) % 2 === 0 ? nextStartsFar : !nextStartsFar;
+        }
+        state.pickup = null;
+        state.phase = "harvest";
         save();
         if (state.row >= CFG.ROW_COUNT) beginTrip("finish");
         else if (needsUnload()) beginTrip("harvest");
     }
 
     function returnFromDepot() {
-        const target = returnTarget();
-        followRoute([
-            { x: CFG.CHEST_STAND.x, z: CFG.NEAR_Z },
-            { x: target.x, z: CFG.NEAR_Z },
-            target,
-        ]);
+        followRoute(returnDepotRoute());
         release();
         ensureHarvestTool();
         completeCycle();
         startCycle();
-        state.phase = "harvest";
+        state.phase = state.resumePhase === "pickup" ? "pickup" : "harvest";
         state.waypoint = 0;
         save();
     }
@@ -1702,12 +2074,16 @@
                 case "harvest":
                     harvestRow();
                     break;
+                case "pickup":
+                    collectRow();
+                    break;
+                case "rowCleanup":
+                    release();
+                    maintainSeedCargo();
+                    finishPickup();
+                    break;
                 case "toChest":
-                    followRoute([
-                        { x: state.tripOrigin.x, z: CFG.NEAR_Z },
-                        { x: CFG.CHEST_STAND.x, z: CFG.NEAR_Z },
-                        CFG.CHEST_STAND,
-                    ]);
+                    followRoute(state.depotRoute);
                     state.phase = "unload";
                     state.waypoint = 0;
                     save();
@@ -1720,7 +2096,7 @@
                     break;
                 case "eat":
                     eatBeforeReturn();
-                    if (state.resumePhase !== "finish") maintainWheatCargo();
+                    if (state.resumePhase !== "finish") maintainSeedCargo();
                     state.phase =
                         state.resumePhase === "finish"
                             ? "done"

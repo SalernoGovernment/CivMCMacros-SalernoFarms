@@ -14,6 +14,7 @@ const coordinates = {
     chestAim: { x: -7822.5, y: 97.5, z: 5969.5 },
 };
 const cropType = "potato"; // Singular vanilla harvest item, e.g. "carrot".
+const keepSeeds = false; // Separate seed drops (wheat/beetroot) only; ignored for carrot/potato.
 const logLevel = "INFO"; // DEBUG | INFO | ERROR | OFF
 // Read one private settings file beside this script or in its nearest parent folder.
 // No working-directory dependency; JSON values and underlying errors are never logged.
@@ -51,6 +52,7 @@ const discordWebhookUrl = localDiscordSettings.discordWebhookUrl;
 const parameters = JsMacros.createCustomEvent("OneReplantParameters");
 parameters.putString("coordinates", JSON.stringify(coordinates));
 parameters.putString("cropType", cropType);
+parameters.putString("keepSeeds", String(keepSeeds));
 parameters.putString("logLevel", logLevel);
 parameters.putString("discordUserId", discordUserId);
 parameters.putString("discordWebhookUrl", discordWebhookUrl);

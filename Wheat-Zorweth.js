@@ -16,11 +16,12 @@ const coordinates = {
     plantsPerRow: 180,
     rowSpacing: 1,
     plantSpacing: 1,
-    // Same south-side chest stand; approach now follows the eastern field edge.
+    // Same south-side chest stand; shared engine computes an inside-farm approach.
     chestStand: { x: chestBlock.x + 0.5, y: walkingY, z: chestBlock.z + 1.5 },
     chestAim: { x: chestBlock.x + 0.5, y: chestBlock.y + 0.5, z: chestBlock.z + 0.5 },
 };
 const cropType = "wheat";
+const keepSeeds = false; // Separate seed drops (wheat/beetroot) only; ignored for carrot/potato.
 const logLevel = "INFO"; // DEBUG | INFO | ERROR | OFF
 // Read one private settings file beside this script or in its nearest parent folder.
 // No working-directory dependency; JSON values and underlying errors are never logged.
@@ -58,6 +59,7 @@ const discordWebhookUrl = localDiscordSettings.discordWebhookUrl;
 const parameters = JsMacros.createCustomEvent("OneReplantParameters");
 parameters.putString("coordinates", JSON.stringify(coordinates));
 parameters.putString("cropType", cropType);
+parameters.putString("keepSeeds", String(keepSeeds));
 parameters.putString("logLevel", logLevel);
 parameters.putString("discordUserId", discordUserId);
 parameters.putString("discordWebhookUrl", discordWebhookUrl);

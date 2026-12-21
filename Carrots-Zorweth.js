@@ -4,6 +4,8 @@
 // Supplied crop blocks: (-1324,68,-16295) through (-1395,68,-16402), inclusive.
 // Chest block confirmed by owner, 2026-11-28: (-1318,68,-16296).
 // Run evidence: farmland feet Y=68.9375, depot floor Y=69 (inside the existing tolerance).
+// V8.8+ trunk fixes the recorded chest-trip overshoot with measured braking
+// and bounded arrival drift; farm/chest centers below remain unchanged.
 const chestBlock = { x: -1318, y: 68, z: -16296 };
 const walkingY = 68.9375;
 const coordinates = {
@@ -21,6 +23,7 @@ const coordinates = {
     chestAim: { x: chestBlock.x + 0.5, y: chestBlock.y + 0.5, z: chestBlock.z + 0.5 },
 };
 const cropType = "carrot";
+const keepSeeds = false; // Separate seed drops (wheat/beetroot) only; ignored for carrot/potato.
 const logLevel = "INFO"; // DEBUG | INFO | ERROR | OFF
 // Read one private settings file beside this script or in its nearest parent folder.
 // No working-directory dependency; JSON values and underlying errors are never logged.
@@ -58,6 +61,7 @@ const discordWebhookUrl = localDiscordSettings.discordWebhookUrl;
 const parameters = JsMacros.createCustomEvent("OneReplantParameters");
 parameters.putString("coordinates", JSON.stringify(coordinates));
 parameters.putString("cropType", cropType);
+parameters.putString("keepSeeds", String(keepSeeds));
 parameters.putString("logLevel", logLevel);
 parameters.putString("discordUserId", discordUserId);
 parameters.putString("discordWebhookUrl", discordWebhookUrl);
